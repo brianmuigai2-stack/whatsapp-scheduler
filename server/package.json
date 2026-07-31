@@ -1,0 +1,21 @@
+{
+  "name": "whatsapp-scheduler-server",
+  "version": "1.0.0",
+  "description": "WhatsApp message scheduling server",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "node-cron": "^3.0.3",
+    "pino": "^8.18.0",
+    "qrcode": "^1.5.3",
+    "uuid": "^9.0.1",
+    "whatsapp-web.js": "^1.23.0"
+  }
+}
