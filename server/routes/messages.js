@@ -12,7 +12,7 @@ router.get('/', (req, res) => {
 router.post('/', (req, res) => {
   try {
     const { db, schedulerService } = req.app.locals;
-    const { phoneNumber, chatId, isGroup, message, scheduledTime } = req.body;
+    const { phoneNumber, chatId, isGroup, recipientType, recipientName, message, scheduledTime } = req.body;
     
     if (!message) return res.status(400).json({ error: 'Message content is required' });
     if (!scheduledTime) return res.status(400).json({ error: 'Scheduled time is required' });
@@ -20,10 +20,9 @@ router.post('/', (req, res) => {
     const scheduledDate = new Date(scheduledTime);
     if (scheduledDate <= new Date()) return res.status(400).json({ error: 'Scheduled time must be in the future' });
     
-    if (!isGroup && !phoneNumber) return res.status(400).json({ error: 'Phone number is required' });
-    if (isGroup && !chatId) return res.status(400).json({ error: 'Chat ID is required for groups' });
+    if (!phoneNumber && !chatId) return res.status(400).json({ error: 'Choose a contact, group, channel, or phone number' });
     
-    const newMessage = db.createMessage(phoneNumber || null, chatId || null, isGroup || false, message, scheduledTime);
+    const newMessage = db.createMessage(phoneNumber || null, chatId || null, isGroup || false, message, scheduledTime, recipientType, recipientName);
     schedulerService.scheduleMessage(newMessage.id, scheduledTime);
     res.status(201).json({ message: newMessage });
   } catch (error) {

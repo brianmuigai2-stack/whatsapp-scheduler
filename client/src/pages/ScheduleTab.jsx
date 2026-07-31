@@ -1,11 +1,19 @@
 import { useState, useEffect } from 'react';
 import { useStore } from '../context/store';
 import { format, addDays, addHours, setHours, setMinutes } from 'date-fns';
-import { Send, Clock, Users, User, MessageSquare, Calendar, Loader2, Phone } from 'lucide-react';
+import { Send, Clock, Users, User, MessageSquare, Calendar, Loader2, Phone, Radio } from 'lucide-react';
 import Toast from '../components/Toast';
 
+function mergeById(...lists) {
+  const map = new Map();
+  lists.flat().forEach(item => {
+    if (item?.id) map.set(item.id, { ...map.get(item.id), ...item });
+  });
+  return Array.from(map.values());
+}
+
 export default function ScheduleTab() {
-  const { contacts, chats, fetchContacts, fetchChats, scheduleMessage, loading } = useStore();
+  const { contacts, chats, channels, fetchContacts, fetchChats, fetchChannels, scheduleMessage, loading } = useStore();
 
   const [message, setMessage] = useState('');
   const [recipientType, setRecipientType] = useState('contact');
@@ -21,6 +29,7 @@ export default function ScheduleTab() {
   useEffect(() => {
     fetchContacts();
     fetchChats();
+    fetchChannels();
     const now = new Date();
     setScheduledDate(format(now, 'yyyy-MM-dd'));
     setScheduledTime(format(setMinutes(setHours(now, now.getHours() + 1), 0), 'HH:mm'));
@@ -47,6 +56,23 @@ export default function ScheduleTab() {
     }
   };
 
+  const clearSelectedRecipient = () => {
+    setSelectedContact(null);
+    setSelectedChat(null);
+    setIsGroup(false);
+  };
+
+  const handleRecipientTypeChange = (type) => {
+    setRecipientType(type);
+    setPhoneNumber('');
+    clearSelectedRecipient();
+  };
+
+  const handlePhoneChange = (value) => {
+    setPhoneNumber(value);
+    clearSelectedRecipient();
+  };
+
   const handleContactSelect = (contact) => {
     setSelectedContact(contact);
     setSelectedChat(null);
@@ -58,7 +84,7 @@ export default function ScheduleTab() {
     setSelectedChat(chat);
     setSelectedContact(null);
     setPhoneNumber('');
-    setIsGroup(true);
+    setIsGroup(chat.type === 'group' || chat.isGroup);
   };
 
   const handlePhoneSubmit = () => {
@@ -78,10 +104,14 @@ export default function ScheduleTab() {
     if (scheduledDateTime <= new Date()) return;
 
     try {
+      const selectedPhone = selectedContact?.phone || selectedContact?.number || phoneNumber;
+      const selectedRecipientType = selectedChat?.type || (isGroup ? 'group' : 'contact');
       await scheduleMessage({
-        phoneNumber: selectedContact?.phone || phoneNumber,
+        phoneNumber: selectedChat ? null : selectedPhone,
         chatId: selectedChat?.id || null,
         isGroup,
+        recipientType: selectedRecipientType,
+        recipientName: selectedContact?.name || selectedChat?.name || selectedPhone,
         message: message.trim(),
         scheduledTime: scheduledDateTime.toISOString()
       });
@@ -93,6 +123,17 @@ export default function ScheduleTab() {
       setShowSuccess(true);
     } catch (err) {}
   };
+
+  const directContacts = contacts.filter(contact => contact.type === 'contact' && !contact.isGroup && !contact.isChannel);
+  const groups = mergeById(
+    contacts.filter(contact => contact.type === 'group' || contact.isGroup),
+    chats.filter(chat => chat.type === 'group' || chat.isGroup)
+  );
+  const mergedChannels = mergeById(
+    contacts.filter(contact => contact.type === 'channel' || contact.isChannel),
+    chats.filter(chat => chat.type === 'channel' || chat.isChannel),
+    channels
+  );
 
   return (
     <div className="space-y-6">
@@ -119,7 +160,7 @@ export default function ScheduleTab() {
               <div className="flex gap-2">
                 <div className="flex-1 relative">
                   <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
-                  <input type="tel" value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)}
+                  <input type="tel" value={phoneNumber} onChange={(e) => handlePhoneChange(e.target.value)}
                     placeholder="Enter phone number (with country code)"
                     className="w-full pl-10 pr-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-whatsapp-green focus:border-transparent" />
                 </div>
@@ -131,36 +172,40 @@ export default function ScheduleTab() {
             </div>
 
             <div className="flex gap-2 mb-4">
-              <button type="button" onClick={() => setRecipientType('contact')}
+              <button type="button" onClick={() => handleRecipientTypeChange('contact')}
                 className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${recipientType === 'contact' ? 'bg-whatsapp-green text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
                 <Users className="w-4 h-4" /> Contacts
               </button>
-              <button type="button" onClick={() => setRecipientType('chat')}
-                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${recipientType === 'chat' ? 'bg-whatsapp-green text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
+              <button type="button" onClick={() => handleRecipientTypeChange('group')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${recipientType === 'group' ? 'bg-whatsapp-green text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
                 <MessageSquare className="w-4 h-4" /> Groups
+              </button>
+              <button type="button" onClick={() => handleRecipientTypeChange('channel')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${recipientType === 'channel' ? 'bg-whatsapp-green text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>
+                <Radio className="w-4 h-4" /> Channels
               </button>
             </div>
 
             {recipientType === 'contact' && (
               <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-xl">
-                {contacts.filter(c => !c.isGroup).map((contact) => (
+                {directContacts.map((contact) => (
                   <button key={contact.id} type="button" onClick={() => handleContactSelect(contact)}
                     className={`w-full flex items-center gap-3 p-3 text-left hover:bg-gray-50 transition-colors ${selectedContact?.id === contact.id ? 'bg-whatsapp-green/10' : ''}`}>
                     <div className="w-10 h-10 bg-whatsapp-green/20 rounded-full flex items-center justify-center">
                       <User className="w-5 h-5 text-whatsapp-green" />
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <p className="font-medium text-gray-800">{contact.name}</p>
-                      <p className="text-sm text-gray-500">{contact.number}</p>
+                      <p className="text-sm text-gray-500">{contact.number || contact.phone}</p>
                     </div>
                   </button>
                 ))}
               </div>
             )}
 
-            {recipientType === 'chat' && (
+            {recipientType === 'group' && (
               <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-xl">
-                {chats.filter(c => c.isGroup).map((chat) => (
+                {groups.map((chat) => (
                   <button key={chat.id} type="button" onClick={() => handleChatSelect(chat)}
                     className={`w-full flex items-center gap-3 p-3 text-left hover:bg-gray-50 transition-colors ${selectedChat?.id === chat.id ? 'bg-whatsapp-green/10' : ''}`}>
                     <div className="w-10 h-10 bg-whatsapp-green/20 rounded-full flex items-center justify-center">
@@ -175,15 +220,35 @@ export default function ScheduleTab() {
               </div>
             )}
 
+            {recipientType === 'channel' && (
+              <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-xl">
+                {mergedChannels.map((channel) => (
+                  <button key={channel.id} type="button" onClick={() => !channel.isReadOnly && handleChatSelect(channel)} disabled={channel.isReadOnly}
+                    className={`w-full flex items-center gap-3 p-3 text-left transition-colors ${channel.isReadOnly ? 'cursor-not-allowed opacity-60' : 'hover:bg-gray-50'} ${selectedChat?.id === channel.id ? 'bg-whatsapp-green/10' : ''}`}>
+                    <div className="w-10 h-10 bg-sky-100 rounded-full flex items-center justify-center">
+                      <Radio className="w-5 h-5 text-sky-700" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <p className="font-medium text-gray-800 truncate">{channel.name}</p>
+                        {channel.isReadOnly && <span className="px-2 py-0.5 bg-gray-100 text-gray-500 text-xs rounded-lg shrink-0">Read only</span>}
+                      </div>
+                      <p className="text-sm text-gray-500 truncate">{channel.description || channel.lastMessage || 'Channel'}</p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
             {(selectedContact || selectedChat) && (
               <div className="mt-4 p-3 bg-whatsapp-green/10 rounded-xl flex items-center justify-between">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 bg-whatsapp-green rounded-full flex items-center justify-center">
-                    {isGroup ? <Users className="w-4 h-4 text-white" /> : <User className="w-4 h-4 text-white" />}
+                    {selectedChat?.type === 'channel' || selectedChat?.isChannel ? <Radio className="w-4 h-4 text-white" /> : isGroup ? <Users className="w-4 h-4 text-white" /> : <User className="w-4 h-4 text-white" />}
                   </div>
                   <div>
                     <p className="font-medium text-gray-800">{selectedContact?.name || selectedChat?.name}</p>
-                    <p className="text-xs text-gray-500">{isGroup ? 'Group' : 'Contact'}</p>
+                    <p className="text-xs text-gray-500">{selectedChat?.type === 'channel' || selectedChat?.isChannel ? 'Channel' : isGroup ? 'Group' : 'Contact'}</p>
                   </div>
                 </div>
                 <button type="button" onClick={() => { setSelectedContact(null); setSelectedChat(null); }}

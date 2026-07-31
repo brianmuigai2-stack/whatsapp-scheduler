@@ -8,6 +8,7 @@ export const useStore = create((set, get) => ({
   connecting: false,
   contacts: [],
   chats: [],
+  channels: [],
   messages: [],
   activeTab: 'schedule',
   loading: false,
@@ -45,7 +46,7 @@ export const useStore = create((set, get) => ({
   disconnect: async () => {
     try {
       await fetch(`${API_URL}/whatsapp/disconnect`, { method: 'POST' });
-      set({ isConnected: false, qrCode: null, contacts: [], chats: [] });
+      set({ isConnected: false, qrCode: null, contacts: [], chats: [], channels: [] });
     } catch (error) {
       set({ error: error.message });
     }
@@ -55,6 +56,7 @@ export const useStore = create((set, get) => ({
     try {
       const res = await fetch(`${API_URL}/whatsapp/contacts`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to fetch contacts');
       set({ contacts: data.contacts });
       return data.contacts;
     } catch (error) {
@@ -67,8 +69,22 @@ export const useStore = create((set, get) => ({
     try {
       const res = await fetch(`${API_URL}/whatsapp/chats`);
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to fetch chats');
       set({ chats: data.chats });
       return data.chats;
+    } catch (error) {
+      set({ error: error.message });
+      return [];
+    }
+  },
+
+  fetchChannels: async () => {
+    try {
+      const res = await fetch(`${API_URL}/whatsapp/channels`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to fetch channels');
+      set({ channels: data.channels });
+      return data.channels;
     } catch (error) {
       set({ error: error.message });
       return [];

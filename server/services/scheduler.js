@@ -29,7 +29,7 @@ export default class SchedulerService {
         this.runningJobs.set(message.id, true);
 
         try {
-          if (message.is_group) {
+          if (message.chat_id) {
             await this.whatsappService.sendMessageById(message.chat_id, message.message);
           } else {
             await this.whatsappService.sendMessage(message.phone_number, message.message);

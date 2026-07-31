@@ -58,6 +58,17 @@ router.get('/chats', async (req, res) => {
   }
 });
 
+router.get('/channels', async (req, res) => {
+  try {
+    const { whatsappService } = req.app.locals;
+    if (!whatsappService.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
+    const channels = await whatsappService.getChannels();
+    res.json({ channels });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 router.post('/send', async (req, res) => {
   try {
     const { whatsappService } = req.app.locals;

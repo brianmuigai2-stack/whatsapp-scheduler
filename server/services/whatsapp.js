@@ -71,13 +71,43 @@ export default class WhatsAppService {
     if (!this.isConnected()) throw new Error('WhatsApp is not connected');
     const contacts = await this.client.getContacts();
     return contacts
-      .filter(c => !c.isMe && c.name)
-      .map(c => ({
-        id: c.id._serialized,
-        name: c.name || c.pushname || 'Unknown',
-        number: c.number,
-        isGroup: c.isGroup
-      }));
+      .filter(c => !c.isMe)
+      .map(c => this.mapContact(c))
+      .filter(c => c.name || c.number || c.type !== 'contact');
+  }
+
+  getChatType(chat) {
+    const serializedId = chat.id?._serialized || '';
+    if (chat.isChannel || chat.id?.server === 'newsletter' || serializedId.includes('@newsletter')) return 'channel';
+    if (chat.isGroup || chat.id?.server === 'g.us' || serializedId.includes('@g.us')) return 'group';
+    return 'contact';
+  }
+
+  mapContact(contact) {
+    const type = this.getChatType(contact);
+    return {
+      id: contact.id._serialized,
+      name: contact.name || contact.pushname || contact.shortName || contact.verifiedName || contact.number || 'Unknown',
+      number: type === 'contact' ? contact.number : null,
+      isGroup: type === 'group',
+      isChannel: type === 'channel',
+      type
+    };
+  }
+
+  mapChat(chat) {
+    const type = this.getChatType(chat);
+    return {
+      id: chat.id._serialized,
+      name: chat.name || 'Unnamed chat',
+      unreadCount: chat.unreadCount || 0,
+      isGroup: type === 'group',
+      isChannel: type === 'channel',
+      isReadOnly: Boolean(chat.isReadOnly),
+      type,
+      description: chat.description || chat.channelMetadata?.description || null,
+      lastMessage: chat.lastMessage?.body || null
+    };
   }
 
   async getChats() {
@@ -85,13 +115,15 @@ export default class WhatsAppService {
     const chats = await this.client.getChats();
     return chats
       .filter(c => c.unreadCount > 0 || c.name)
-      .map(c => ({
-        id: c.id._serialized,
-        name: c.name,
-        unreadCount: c.unreadCount,
-        isGroup: c.isGroup,
-        lastMessage: c.lastMessage?.body || null
-      }));
+      .map(c => this.mapChat(c));
+  }
+
+  async getChannels() {
+    if (!this.isConnected()) throw new Error('WhatsApp is not connected');
+    const channels = typeof this.client.getChannels === 'function'
+      ? await this.client.getChannels()
+      : (await this.client.getChats()).filter(c => this.getChatType(c) === 'channel');
+    return channels.map(c => this.mapChat(c));
   }
 
   async sendMessage(to, message) {

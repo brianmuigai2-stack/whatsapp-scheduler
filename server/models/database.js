@@ -24,6 +24,8 @@ export default class MessageDatabase {
         phone_number TEXT,
         chat_id TEXT,
         is_group INTEGER DEFAULT 0,
+        recipient_type TEXT DEFAULT 'contact',
+        recipient_name TEXT,
         message TEXT NOT NULL,
         scheduled_time TEXT NOT NULL,
         status TEXT DEFAULT 'pending',
@@ -44,15 +46,24 @@ export default class MessageDatabase {
       CREATE INDEX IF NOT EXISTS idx_messages_status ON messages(status);
       CREATE INDEX IF NOT EXISTS idx_messages_scheduled ON messages(scheduled_time);
     `);
+
+    const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name);
+    if (!messageColumns.includes('recipient_type')) {
+      this.db.prepare("ALTER TABLE messages ADD COLUMN recipient_type TEXT DEFAULT 'contact'").run();
+    }
+    if (!messageColumns.includes('recipient_name')) {
+      this.db.prepare('ALTER TABLE messages ADD COLUMN recipient_name TEXT').run();
+    }
   }
 
-  createMessage(phoneNumber, chatId, isGroup, message, scheduledTime) {
+  createMessage(phoneNumber, chatId, isGroup, message, scheduledTime, recipientType = null, recipientName = null) {
     const id = uuidv4();
+    const normalizedType = recipientType || (isGroup ? 'group' : chatId ? 'chat' : 'contact');
     const stmt = this.db.prepare(`
-      INSERT INTO messages (id, phone_number, chat_id, is_group, message, scheduled_time)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (id, phone_number, chat_id, is_group, recipient_type, recipient_name, message, scheduled_time)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    stmt.run(id, phoneNumber, chatId, isGroup ? 1 : 0, message, scheduledTime);
+    stmt.run(id, phoneNumber, chatId, isGroup ? 1 : 0, normalizedType, recipientName, message, scheduledTime);
     return this.getMessage(id);
   }
 

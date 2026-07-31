@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useStore } from '../context/store';
 import { format, formatDistanceToNow, isPast } from 'date-fns';
-import { Clock, CheckCircle, XCircle, Trash2, X, Loader2, MessageSquare, AlertCircle } from 'lucide-react';
+import { Clock, CheckCircle, XCircle, Trash2, X, Loader2, MessageSquare, AlertCircle, Radio, Users, User } from 'lucide-react';
 import Toast from '../components/Toast';
 
 const statusConfig = {
@@ -9,6 +9,13 @@ const statusConfig = {
   sent: { icon: CheckCircle, color: 'text-green-500', bgColor: 'bg-green-50', borderColor: 'border-green-200', label: 'Sent' },
   failed: { icon: XCircle, color: 'text-red-500', bgColor: 'bg-red-50', borderColor: 'border-red-200', label: 'Failed' },
   cancelled: { icon: XCircle, color: 'text-gray-400', bgColor: 'bg-gray-50', borderColor: 'border-gray-200', label: 'Cancelled' }
+};
+
+const recipientConfig = {
+  contact: { label: 'Contact', Icon: User },
+  group: { label: 'Group', Icon: Users },
+  channel: { label: 'Channel', Icon: Radio },
+  chat: { label: 'Chat', Icon: MessageSquare }
 };
 
 export default function MessagesTab() {
@@ -82,6 +89,10 @@ export default function MessagesTab() {
           const isPending = message.status === 'pending';
           const scheduledDate = new Date(message.scheduled_time);
           const isPastDue = isPast(scheduledDate) && isPending;
+          const recipientType = message.recipient_type || (message.is_group ? 'group' : message.chat_id ? 'chat' : 'contact');
+          const recipient = recipientConfig[recipientType] || recipientConfig.chat;
+          const RecipientIcon = recipient.Icon;
+          const recipientName = message.recipient_name || message.phone_number || message.chat_id || 'Unknown';
 
           return (
             <div key={message.id} className={`bg-white rounded-xl shadow-sm border-l-4 ${config.borderColor} overflow-hidden`}>
@@ -92,7 +103,10 @@ export default function MessagesTab() {
                       <Icon className={`w-5 h-5 ${config.color}`} />
                     </div>
                     <div>
-                      <p className="font-medium text-gray-800">{message.is_group ? 'Group' : 'Contact'}: {message.phone_number || 'Unknown'}</p>
+                      <p className="font-medium text-gray-800 flex items-center gap-2">
+                        <RecipientIcon className="w-4 h-4 text-gray-400" />
+                        {recipient.label}: {recipientName}
+                      </p>
                       <p className="text-sm text-gray-500">{format(scheduledDate, "MMM d, yyyy 'at' h:mm a")}</p>
                     </div>
                   </div>
