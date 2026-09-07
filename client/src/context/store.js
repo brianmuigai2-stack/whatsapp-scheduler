@@ -4,6 +4,7 @@ const API_URL = '/api';
 
 export const useStore = create((set, get) => ({
   isConnected: false,
+  isCheckingStatus: false,
   qrCode: null,
   connecting: false,
   phoneLoginState: 'idle',
@@ -12,13 +13,37 @@ export const useStore = create((set, get) => ({
   chats: [],
   channels: [],
   messages: [],
-  activeTab: 'schedule',
   loading: false,
   error: null,
 
-  setActiveTab: (tab) => set({ activeTab: tab }),
   setError: (error) => set({ error }),
   clearError: () => set({ error: null }),
+
+  initialCheckStatus: async () => {
+    set({ isCheckingStatus: true, error: null });
+    try {
+      const res = await fetch(`${API_URL}/whatsapp/status`);
+      const data = await res.json();
+      set({
+        isConnected: data.connected,
+        qrCode: data.qrCode,
+        connecting: data.qrCode ? true : (data.connecting || false),
+        phoneLoginState: data.phoneLoginState || 'idle',
+        phoneError: null,
+      });
+
+      if (!data.connected && !data.qrCode && !data.connecting && !get().connecting && get().phoneLoginState === 'idle') {
+        await get().connect();
+      }
+
+      return data;
+    } catch (error) {
+      set({ error: error.message });
+      return null;
+    } finally {
+      set({ isCheckingStatus: false });
+    }
+  },
 
   checkStatus: async () => {
     try {
