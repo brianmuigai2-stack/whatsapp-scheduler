@@ -45,6 +45,11 @@ app.listen(PORT, () => {
   logger.info(`Server running on port ${PORT}`);
   schedulerService.start();
   whatsappService.cleanupOldSessions();
+  whatsappService.initialize().then(() => {
+    logger.info('WhatsApp client initialization started');
+  }).catch(err => {
+    logger.error({ err }, 'Failed to initialize WhatsApp client on startup');
+  });
 });
 
 process.on('SIGTERM', async () => {

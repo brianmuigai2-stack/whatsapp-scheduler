@@ -5,7 +5,7 @@ router.get('/status', async (req, res) => {
   try {
     const { whatsappService } = req.app.locals;
     const qrCode = await whatsappService.getQRCode();
-    res.json({ connected: whatsappService.isConnected(), qrCode, ready: whatsappService.ready });
+    res.json({ connected: whatsappService.isConnected(), qrCode, ready: whatsappService.ready, connecting: whatsappService.connecting });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -17,9 +17,8 @@ router.post('/connect', async (req, res) => {
     if (whatsappService.isConnected()) {
       return res.json({ message: 'Already connected', connected: true });
     }
-    whatsappService.on('qr', () => req.app.locals.logger.info('QR Code generated'));
-    whatsappService.on('ready', () => req.app.locals.logger.info('WhatsApp connected'));
-    whatsappService.on('disconnected', () => req.app.locals.logger.info('WhatsApp disconnected'));
+    whatsappService.isShuttingDown = false;
+    whatsappService.reconnectAttempts = 0;
     await whatsappService.initialize();
     res.json({ message: 'Connection initiated', connected: false });
   } catch (error) {

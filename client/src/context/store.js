@@ -22,7 +22,12 @@ export const useStore = create((set, get) => ({
     try {
       const res = await fetch(`${API_URL}/whatsapp/status`);
       const data = await res.json();
-      set({ isConnected: data.connected, qrCode: data.qrCode, connecting: data.qrCode ? true : false });
+      set({ isConnected: data.connected, qrCode: data.qrCode, connecting: data.qrCode ? true : (data.connecting || false) });
+
+      if (!data.connected && !data.qrCode && !data.connecting && !get().connecting) {
+        await get().connect();
+      }
+
       return data;
     } catch (error) {
       set({ error: error.message });

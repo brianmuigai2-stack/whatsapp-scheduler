@@ -33,7 +33,11 @@ export default class WhatsAppService {
     this.qrCode = null;
     this.ready = false;
     this.eventHandlers = {};
-    
+    this.reconnectAttempts = 0;
+    this.maxReconnectAttempts = 5;
+    this.isShuttingDown = false;
+    this.connecting = false;
+
     if (!fs.existsSync(SESSION_DIR)) {
       fs.mkdirSync(SESSION_DIR, { recursive: true });
     }
@@ -41,6 +45,8 @@ export default class WhatsAppService {
 
   async initialize() {
     if (this.client) return;
+
+    this.connecting = true;
 
     const executablePath = resolveChromeExecutablePath();
 
@@ -53,34 +59,108 @@ export default class WhatsAppService {
       },
     });
 
+    this._registerEventHandlers();
+
+    try {
+      await this.client.initialize();
+    } catch (error) {
+      this.logger.error({ err: error }, 'Failed to initialize WhatsApp client');
+      this._cleanupClient();
+      throw error;
+    }
+  }
+
+  _registerEventHandlers() {
     this.client.on('qr', (qr) => {
       this.qrCode = qr;
       this.logger.info('QR Code received');
       if (this.eventHandlers.qr) this.eventHandlers.qr(qr);
     });
 
+    this.client.on('authenticated', () => {
+      this.logger.info('WhatsApp authenticated');
+      if (this.eventHandlers.authenticated) this.eventHandlers.authenticated();
+    });
+
+    this.client.on('auth_failure', (msg) => {
+      this.logger.error(`WhatsApp auth failure: ${msg}`);
+      this._handleAuthFailure();
+      if (this.eventHandlers.auth_failure) this.eventHandlers.auth_failure(msg);
+    });
+
     this.client.on('ready', () => {
       this.ready = true;
+      this.connecting = false;
       this.qrCode = null;
+      this.reconnectAttempts = 0;
       this.logger.info('WhatsApp is ready!');
       if (this.eventHandlers.ready) this.eventHandlers.ready();
     });
 
     this.client.on('disconnected', () => {
-      this.ready = false;
-      this.client = null;
       this.logger.info('WhatsApp disconnected');
+      this._handleDisconnection();
       if (this.eventHandlers.disconnected) this.eventHandlers.disconnected();
     });
+  }
 
+  _cleanupClient() {
+    this.ready = false;
+    this.qrCode = null;
+    this.client = null;
+    this.connecting = false;
+  }
+
+  _handleAuthFailure() {
+    if (this.isShuttingDown) return;
+
+    this._clearSessionData();
+    this._cleanupClient();
+    this._scheduleReconnect();
+  }
+
+  _handleDisconnection() {
+    if (this.isShuttingDown) return;
+
+    this._cleanupClient();
+    this._scheduleReconnect();
+  }
+
+  _clearSessionData() {
     try {
-      await this.client.initialize();
+      if (fs.existsSync(SESSION_DIR)) {
+        const entries = fs.readdirSync(SESSION_DIR, { withFileTypes: true })
+          .filter(d => d.isDirectory())
+          .map(d => path.join(SESSION_DIR, d.name));
+        for (const dir of entries) {
+          fs.rmSync(dir, { recursive: true, force: true });
+          this.logger.info(`Cleared stale session data: ${dir}`);
+        }
+      }
     } catch (error) {
-      this.client = null;
-      this.ready = false;
-      this.qrCode = null;
-      throw error;
+      this.logger.error({ err: error }, 'Error clearing session data');
     }
+  }
+
+  _scheduleReconnect() {
+    if (this.isShuttingDown) return;
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      this.logger.error('Max reconnect attempts reached. Please restart the server.');
+      return;
+    }
+
+    this.reconnectAttempts++;
+    const delay = 5000 * this.reconnectAttempts;
+
+    this.logger.info(`Reconnecting in ${delay / 1000}s (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
+
+    setTimeout(() => {
+      if (this.isShuttingDown) return;
+      this.initialize().catch(err => {
+        this.logger.error('Reconnect failed:', err.message);
+        this._scheduleReconnect();
+      });
+    }, delay);
   }
 
   on(event, handler) {
@@ -178,17 +258,27 @@ export default class WhatsAppService {
 
   async logout() {
     if (this.client) {
-      await this.client.logout();
-      this.client = null;
-      this.ready = false;
-      this.qrCode = null;
+      this.isShuttingDown = true;
+      try {
+        await this.client.logout();
+      } catch (error) {
+        this.logger.warn({ err: error }, 'Error during logout');
+      }
+      this._cleanupClient();
     }
   }
 
   async destroy() {
-    if (this.client) await this.client.destroy();
-    this.client = null;
-    this.ready = false;
+    this.isShuttingDown = true;
+    this.reconnectAttempts = this.maxReconnectAttempts;
+    if (this.client) {
+      try {
+        await this.client.destroy();
+      } catch (error) {
+        this.logger.warn({ err: error }, 'Error during destroy');
+      }
+    }
+    this._cleanupClient();
   }
 
   cleanupOldSessions() {
