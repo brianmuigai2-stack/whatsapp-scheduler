@@ -10,6 +10,22 @@ const __dirname = path.dirname(__filename);
 
 const SESSION_DIR = path.join(__dirname, '../../.sessions');
 
+const CHROME_CANDIDATES = [
+  process.env.PUPPETEER_EXECUTABLE_PATH,
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/snap/bin/chromium',
+];
+
+function resolveChromeExecutablePath() {
+  for (const candidate of CHROME_CANDIDATES) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export default class WhatsAppService {
   constructor(logger) {
     this.logger = logger;
@@ -26,9 +42,15 @@ export default class WhatsAppService {
   async initialize() {
     if (this.client) return;
 
+    const executablePath = resolveChromeExecutablePath();
+
     this.client = new Client({
       authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
-      puppeteer: { headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] }
+      puppeteer: {
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        ...(executablePath ? { executablePath } : {}),
+      },
     });
 
     this.client.on('qr', (qr) => {
@@ -51,7 +73,14 @@ export default class WhatsAppService {
       if (this.eventHandlers.disconnected) this.eventHandlers.disconnected();
     });
 
-    await this.client.initialize();
+    try {
+      await this.client.initialize();
+    } catch (error) {
+      this.client = null;
+      this.ready = false;
+      this.qrCode = null;
+      throw error;
+    }
   }
 
   on(event, handler) {
@@ -70,10 +99,16 @@ export default class WhatsAppService {
   async getContacts() {
     if (!this.isConnected()) throw new Error('WhatsApp is not connected');
     const contacts = await this.client.getContacts();
+    const seen = new Set();
     return contacts
-      .filter(c => !c.isMe)
+      .filter(c => !c.isMe && c.isMyContact)
       .map(c => this.mapContact(c))
-      .filter(c => c.name || c.number || c.type !== 'contact');
+      .filter(c => c.name || c.number || c.type !== 'contact')
+      .filter(c => {
+        if (seen.has(c.id)) return false;
+        seen.add(c.id);
+        return true;
+      });
   }
 
   getChatType(chat) {
@@ -160,18 +195,18 @@ export default class WhatsAppService {
     try {
       if (fs.existsSync(SESSION_DIR)) {
         const files = fs.readdirSync(SESSION_DIR);
+        const thirtyDaysAgo = new Date() - (30 * 24 * 60 * 60 * 1000);
         files.forEach(file => {
           const filePath = path.join(SESSION_DIR, file);
           const stats = fs.statSync(filePath);
-          const thirtyDaysAgo = new Date() - (30 * 24 * 60 * 60 * 1000);
           if (stats.mtime.getTime() < thirtyDaysAgo) {
-            fs.unlinkSync(filePath);
+            fs.rmSync(filePath, { recursive: true, force: true });
             this.logger.info(`Cleaned up old session: ${file}`);
           }
         });
       }
     } catch (error) {
-      this.logger.error('Error cleaning up sessions:', error);
+      this.logger.error({ err: error }, 'Error cleaning up sessions');
     }
   }
 }
