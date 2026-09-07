@@ -1,9 +1,12 @@
 import pkg from 'whatsapp-web.js';
-const { Client, LocalAuth } = pkg;
+const { Client, LocalAuth, Events } = pkg;
 import qrcode from 'qrcode';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { serverEvents } from '../events.js';
+import { exec } from 'child_process';
+import { promisify } from 'util';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,6 +21,26 @@ const CHROME_CANDIDATES = [
   '/usr/bin/chromium-browser',
   '/snap/bin/chromium',
 ];
+
+const execAsync = promisify(exec);
+
+async function killStaleChrome(sessionDir, logger) {
+  try {
+    const sessionName = path.basename(sessionDir);
+    const escapedSessionDir = sessionDir.replace(/'/g, "'\\''");
+    const commands = [
+      `pkill -f "chromium.*${sessionName}" 2>/dev/null || true`,
+      `pkill -f "chrome.*${sessionName}" 2>/dev/null || true`,
+      `pkill -f "user-data-dir=${escapedSessionDir}" 2>/dev/null || true`,
+    ];
+    for (const cmd of commands) {
+      try { await execAsync(cmd); } catch {}
+    }
+    await new Promise(r => setTimeout(r, 500));
+  } catch (error) {
+    logger.warn({ err: error }, 'Failed to kill stale Chrome');
+  }
+}
 
 function resolveChromeExecutablePath() {
   for (const candidate of CHROME_CANDIDATES) {
@@ -38,27 +61,52 @@ export default class WhatsAppService {
     this.isShuttingDown = false;
     this.connecting = false;
     this.phoneLoginState = 'idle';
+    this.phoneNumber = null;
+    this.pairingCode = null;
+    this.codeExpiresAt = null;
+    this.codeRequestedAt = null;
+    this.resendCooldownMs = 45000;
+    this.phoneLoginError = null;
+    this._codeResolve = null;
+    this._codeReject = null;
+    this._codeTimeoutHandle = null;
 
     if (!fs.existsSync(SESSION_DIR)) {
       fs.mkdirSync(SESSION_DIR, { recursive: true });
     }
   }
 
-  async initialize() {
-    if (this.client) return;
+  async initialize(options = {}) {
+    if (this.client) {
+      if (!options.force) return;
+      try { await this.client.destroy(); } catch {}
+      this._cleanupClient();
+    }
 
     this.connecting = true;
 
+    await killStaleChrome(SESSION_DIR, this.logger);
+
     const executablePath = resolveChromeExecutablePath();
 
-    this.client = new Client({
+    const clientOptions = {
       authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
       puppeteer: {
         headless: true,
         args: ['--no-sandbox', '--disable-setuid-sandbox'],
         ...(executablePath ? { executablePath } : {}),
       },
-    });
+    };
+
+    if (options.phoneNumber) {
+      clientOptions.pairWithPhoneNumber = {
+        phoneNumber: options.phoneNumber,
+        showNotification: true,
+        intervalMs: 180000,
+      };
+    }
+
+    this.client = new Client(clientOptions);
 
     this._registerEventHandlers();
 
@@ -87,6 +135,31 @@ export default class WhatsAppService {
       this.logger.error(`WhatsApp auth failure: ${msg}`);
       this._handleAuthFailure();
       if (this.eventHandlers.auth_failure) this.eventHandlers.auth_failure(msg);
+      if (this._codeReject) {
+        const reject = this._codeReject;
+        this._codeResolve = null;
+        this._codeReject = null;
+        reject(new Error(msg || 'WhatsApp authentication failed'));
+      }
+    });
+
+    this.client.on(Events.CODE_RECEIVED, (code) => {
+      this.pairingCode = code;
+      this.codeRequestedAt = Date.now();
+      this.codeExpiresAt = this.codeRequestedAt + 180000;
+      this.phoneLoginState = 'code_sent';
+      this.logger.info('Pairing code received/rotated by WhatsApp');
+      serverEvents.emit('whatsapp:code_sent', {
+        code,
+        codeLength: code.length,
+        cooldownMs: this.resendCooldownMs,
+      });
+      if (this._codeResolve) {
+        const resolve = this._codeResolve;
+        this._codeResolve = null;
+        this._codeReject = null;
+        resolve(code);
+      }
     });
 
     this.client.on('ready', () => {
@@ -94,14 +167,20 @@ export default class WhatsAppService {
       this.connecting = false;
       this.qrCode = null;
       this.reconnectAttempts = 0;
+      this.phoneLoginState = 'connected';
+      this.phoneNumber = null;
+      this.pairingCode = null;
+      this.codeExpiresAt = null;
       this.logger.info('WhatsApp is ready!');
       if (this.eventHandlers.ready) this.eventHandlers.ready();
+      serverEvents.emit('whatsapp:connected', { connected: true });
     });
 
     this.client.on('disconnected', () => {
       this.logger.info('WhatsApp disconnected');
       this._handleDisconnection();
       if (this.eventHandlers.disconnected) this.eventHandlers.disconnected();
+      serverEvents.emit('whatsapp:disconnected', { connected: false });
     });
   }
 
@@ -110,6 +189,17 @@ export default class WhatsAppService {
     this.qrCode = null;
     this.client = null;
     this.connecting = false;
+    if (this._codeTimeoutHandle) {
+      clearTimeout(this._codeTimeoutHandle);
+      this._codeTimeoutHandle = null;
+    }
+    if (this._codeReject) {
+      const reject = this._codeReject;
+      this._codeResolve = null;
+      this._codeReject = null;
+      reject(new Error('WhatsApp client was reset'));
+    }
+    this._resetPhoneLoginState();
   }
 
   _handleAuthFailure() {
@@ -164,124 +254,232 @@ export default class WhatsAppService {
     }, delay);
   }
 
-  /**
-   * Starts the phone number login flow by interacting with the WhatsApp Web page.
-   * Switches from QR code authentication to phone number entry.
-   */
-  async startPhoneLogin(phoneNumber) {
-    if (!this.client || !this.client.pupPage) {
-      throw new Error('WhatsApp client is not initialized');
+  normalizePhoneNumber(phoneNumber) {
+    if (typeof phoneNumber !== 'string') {
+      throw new Error('Phone number must be a string');
+    }
+    const cleaned = phoneNumber.replace(/[^\d]/g, '');
+    if (cleaned.length < 8) {
+      const err = new Error('Phone number is too short');
+      err.code = 'INVALID_PHONE_NUMBER';
+      throw err;
+    }
+    if (cleaned.length > 15) {
+      const err = new Error('Phone number is too long');
+      err.code = 'INVALID_PHONE_NUMBER';
+      throw err;
+    }
+    return cleaned;
+  }
+
+  _isInCoolingDown() {
+    if (!this.codeRequestedAt) return false;
+    const elapsed = Date.now() - this.codeRequestedAt;
+    return elapsed < this.resendCooldownMs;
+  }
+
+  _resetPhoneLoginState() {
+    this.phoneLoginState = 'idle';
+    this.phoneNumber = null;
+    this.pairingCode = null;
+    this.codeExpiresAt = null;
+    this.codeRequestedAt = null;
+    this.phoneLoginError = null;
+  }
+
+  async _switchToPhoneLinkingMode(phoneNumber) {
+    if (this.client) {
+      if (this._codeResolve || this._codeReject) {
+        const reject = this._codeReject;
+        this._codeResolve = null;
+        this._codeReject = null;
+        if (this._codeTimeoutHandle) clearTimeout(this._codeTimeoutHandle);
+        this._codeTimeoutHandle = null;
+        reject(new Error('WhatsApp client was reset'));
+      }
+      try { await this.client.destroy(); } catch {}
+      this._cleanupClient();
     }
 
-    if (this.phoneLoginState !== 'idle') {
-      throw new Error('Phone login is already in progress');
-    }
+    this.phoneLoginState = 'requesting_code';
+    this.phoneNumber = phoneNumber;
+    this.pairingCode = null;
+    this.codeExpiresAt = null;
+    this.codeRequestedAt = Date.now();
+    this.phoneLoginError = null;
 
-    this.phoneLoginState = 'entering_phone';
-    const page = this.client.pupPage;
-    const cleanPhone = phoneNumber.replace(/[^\d]/g, '');
+    await killStaleChrome(SESSION_DIR, this.logger);
+
+    const executablePath = resolveChromeExecutablePath();
+
+    this.client = new Client({
+      authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
+      pairWithPhoneNumber: {
+        phoneNumber,
+        showNotification: true,
+        intervalMs: 180000,
+      },
+      puppeteer: {
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        ...(executablePath ? { executablePath } : {}),
+      },
+    });
+
+    this._registerEventHandlers();
+
+    const codePromise = new Promise((resolve, reject) => {
+      this._codeResolve = (code) => {
+        if (this._codeTimeoutHandle) clearTimeout(this._codeTimeoutHandle);
+        this._codeResolve = null;
+        this._codeReject = null;
+        resolve(code);
+      };
+      this._codeReject = (err) => {
+        if (this._codeTimeoutHandle) clearTimeout(this._codeTimeoutHandle);
+        this._codeResolve = null;
+        this._codeReject = null;
+        reject(err);
+      };
+      this._codeTimeoutHandle = setTimeout(() => {
+        this._codeResolve = null;
+        this._codeReject = null;
+        reject(new Error('Timed out waiting for WhatsApp to generate a pairing code'));
+      }, 60000);
+    });
 
     try {
-      await this._clickByText([
-        "can't scan", 'use your phone', 'link with phone',
-        'use phone number', "don't have a phone", 'can\'t scan a qr',
-        'use your phone number to link',
-      ]);
+      await this.client.initialize();
+    } catch (error) {
+      this.logger.error({ err: error }, 'Failed to initialize WhatsApp client for phone login');
+      if (this._codeReject) {
+        const reject = this._codeReject;
+        this._codeResolve = null;
+        this._codeReject = null;
+        if (this._codeTimeoutHandle) clearTimeout(this._codeTimeoutHandle);
+        this._codeTimeoutHandle = null;
+        reject(new Error('WhatsApp failed to initialize: ' + error.message));
+      }
+      this._cleanupClient();
+      const err = new Error('WhatsApp failed to initialize for phone login: ' + error.message);
+      err.code = 'CLIENT_NOT_INITIALIZED';
+      throw err;
+    }
 
-      await page.waitForFunction(
-        () => {
-          const inputs = document.querySelectorAll('input');
-          for (const input of inputs) {
-            if (input.type === 'tel' || input.type === 'text' || input.type === 'number') {
-              const placeholder = (input.placeholder || '').toLowerCase();
-              if (placeholder.includes('phone') || placeholder.includes('number') || placeholder.includes('enter')) {
-                return true;
-              }
-            }
-          }
-          return false;
-        },
-        { timeout: 15000 }
-      );
+    return codePromise;
+  }
 
-      await page.evaluate((phone) => {
-        const inputs = document.querySelectorAll('input[type="tel"], input[type="text"], input[type="number"]');
-        for (const input of inputs) {
-          const placeholder = (input.placeholder || '').toLowerCase();
-          if (placeholder.includes('phone') || placeholder.includes('number') || placeholder.includes('enter')) {
-            input.value = phone;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-            break;
-          }
-        }
-      }, cleanPhone);
+  async startPhoneLogin(phoneNumber) {
+    if (this.ready || this.isConnected()) {
+      const err = new Error('WhatsApp is already connected');
+      err.code = 'ALREADY_CONNECTED';
+      throw err;
+    }
 
-      await this._clickByText(['next', 'send', 'continue', 'verify', 'proceed']);
+    if (this.phoneLoginState === 'requesting_code' || this.phoneLoginState === 'code_sent') {
+      if (this._isInCoolingDown() || this.phoneLoginState === 'requesting_code') {
+        const err = new Error('A pairing code request is already in progress');
+        err.code = 'PHONE_LOGIN_IN_PROGRESS';
+        throw err;
+      }
+    }
 
-      await page.waitForFunction(
-        () => {
-          const inputs = document.querySelectorAll('input');
-          for (const input of inputs) {
-            if (input.type === 'number' || input.inputMode === 'numeric' || input.autocomplete === 'one-time-code') {
-              return true;
-            }
-          }
-          return false;
-        },
-        { timeout: 30000 }
-      );
+    let cleanPhone;
+    try {
+      cleanPhone = this.normalizePhoneNumber(phoneNumber);
+    } catch (err) {
+      this.phoneLoginError = err.message;
+      throw err;
+    }
 
-      this.phoneLoginState = 'waiting_for_code';
-      this.logger.info('Phone number submitted, waiting for verification code');
+    try {
+      this.isShuttingDown = false;
+        this.reconnectAttempts = 0;
 
-      return { success: true, message: 'Verification code sent to your phone' };
+        const codePromise = await this._switchToPhoneLinkingMode(cleanPhone);
+
+        const code = await codePromise;
+        this.pairingCode = code;
+        this.phoneLoginState = 'code_sent';
+        this.codeRequestedAt = Date.now();
+        this.codeExpiresAt = this.codeRequestedAt + 180000;
+        this.logger.info('Pairing code generated', { phone: cleanPhone });
+
+        return {
+          success: true,
+          phoneNumber: cleanPhone,
+          code,
+          expiresAt: this.codeExpiresAt,
+          cooldownMs: this.resendCooldownMs,
+          codeLength: code.length,
+        };
     } catch (error) {
       this.logger.error({ err: error }, 'Phone login failed');
-      this.phoneLoginState = 'idle';
+      this.phoneLoginError = error.message;
+      this.phoneLoginState = 'failed';
+      this.pairingCode = null;
+      this.codeExpiresAt = null;
+      serverEvents.emit('whatsapp:phone_login_failed', {
+        error: error.message,
+        code: error.code || 'PHONE_LOGIN_FAILED',
+      });
       throw error;
     }
   }
 
-  /**
-   * Submits the verification code received on the user's phone.
-   */
-  async submitPhoneLoginCode(code) {
-    if (!this.client || !this.client.pupPage) {
-      throw new Error('WhatsApp client is not initialized');
+  async resendPairingCode() {
+    if (this.ready || this.isConnected()) {
+      const err = new Error('WhatsApp is already connected');
+      err.code = 'ALREADY_CONNECTED';
+      throw err;
     }
-
-    if (this.phoneLoginState !== 'waiting_for_code') {
-      throw new Error('Phone login is not waiting for a verification code');
+    if (!this.phoneNumber) {
+      const err = new Error('No phone number in progress. Start the phone-login flow first.');
+      err.code = 'NO_PHONE_SESSION';
+      throw err;
     }
-
-    this.phoneLoginState = 'verifying';
-    const page = this.client.pupPage;
-
+    if (this._isInCoolingDown()) {
+      const waitMs = this.resendCooldownMs - (Date.now() - this.codeRequestedAt);
+      const err = new Error(`Please wait ${Math.ceil(waitMs / 1000)} seconds before requesting another code`);
+      err.code = 'RATE_LIMITED';
+      err.cooldownMs = waitMs;
+      throw err;
+    }
     try {
-      await page.waitForSelector('input[type="number"], input[inputmode="numeric"], input[autocomplete="one-time-code"]', { timeout: 10000 });
-
-      const codeStr = String(code);
-      await page.evaluate((code) => {
-        const inputs = document.querySelectorAll('input[type="number"], input[inputmode="numeric"], input[autocomplete="one-time-code"]');
-        for (const input of inputs) {
-          input.value = code;
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }, codeStr);
-
-      await this._clickByText(['verify', 'confirm', 'submit', 'done', 'login', 'sign in']);
-
-      await this._waitForReady(30000);
-
-      this.phoneLoginState = 'idle';
-      return { success: true, message: 'Login successful' };
+      return await this.startPhoneLogin(this.phoneNumber);
     } catch (error) {
-      this.logger.error({ err: error }, 'Phone code verification failed');
-      this.phoneLoginState = 'idle';
+      serverEvents.emit('whatsapp:phone_login_failed', {
+        error: error.message,
+        code: error.code || 'RESEND_FAILED',
+      });
       throw error;
     }
+  }
+
+  async cancelPhoneLogin() {
+    try {
+      if (this.client && typeof this.client.cancelPairingCode === 'function') {
+        await this.client.cancelPairingCode();
+      }
+    } catch (err) {
+      this.logger.warn({ err: err.message }, 'Failed to cancel pairing code');
+    }
+    this._resetPhoneLoginState();
+  }
+
+  getPhoneLoginStatus() {
+    const cooldownRemaining = this.codeRequestedAt
+      ? Math.max(0, this.resendCooldownMs - (Date.now() - this.codeRequestedAt))
+      : 0;
+    return {
+      state: this.phoneLoginState,
+      phoneNumber: this.phoneNumber,
+      code: this.pairingCode,
+      codeLength: this.pairingCode ? this.pairingCode.length : 0,
+      expiresAt: this.codeExpiresAt,
+      cooldownMs: cooldownRemaining,
+      error: this.phoneLoginError,
+    };
   }
 
   _waitForReady(timeout = 30000) {
@@ -326,7 +524,7 @@ export default class WhatsAppService {
           return texts.some(t => text.includes(t.toLowerCase()));
         });
       },
-      { timeout: 15000 },
+      { timeout: 30000 },
       matchTexts
     );
 

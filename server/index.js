@@ -7,6 +7,7 @@ import Database from './models/database.js';
 import whatsappRoutes from './routes/whatsapp.js';
 import messageRoutes from './routes/messages.js';
 import contactRoutes from './routes/contacts.js';
+import { serverEvents } from './events.js';
 
 const logger = pino({ level: 'info' });
 const app = express();
@@ -33,6 +34,27 @@ app.get('/api/health', (req, res) => {
     status: 'ok',
     whatsapp: whatsappService.isConnected(),
     timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/api/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const sendEvent = (event, data) => {
+    res.write(`event: ${event}\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const onEvent = (event, data) => sendEvent(event, data);
+  serverEvents.on('whatsapp:disconnected', onEvent);
+  serverEvents.on('whatsapp:connected', onEvent);
+
+  req.on('close', () => {
+    serverEvents.off('whatsapp:disconnected', onEvent);
+    serverEvents.off('whatsapp:connected', onEvent);
   });
 });
 

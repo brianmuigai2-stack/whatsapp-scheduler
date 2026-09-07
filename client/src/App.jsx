@@ -18,6 +18,64 @@ function AppContent() {
     return () => clearInterval(interval);
   }, [initialCheckStatus, checkStatus]);
 
+  useEffect(() => {
+    const eventSource = new EventSource('/api/events');
+
+    eventSource.addEventListener('whatsapp:disconnected', () => {
+      useStore.getState().setState({
+        isConnected: false,
+        qrCode: null,
+        connecting: false,
+        phoneLoginState: 'idle',
+        phoneNumber: null,
+        pairingCode: null,
+        codeLength: 0,
+        codeExpiresAt: null,
+        cooldownMs: 0,
+        phoneError: null,
+        contacts: [],
+        chats: [],
+        channels: [],
+      });
+    });
+
+    eventSource.addEventListener('whatsapp:connected', () => {
+      useStore.getState().setState({
+        isConnected: true,
+        connecting: false,
+        phoneLoginState: 'connected',
+        phoneError: null,
+      });
+      useStore.getState().initialCheckStatus();
+    });
+
+    eventSource.addEventListener('whatsapp:code_sent', (e) => {
+      const data = JSON.parse(e.data);
+      useStore.getState().setState({
+        phoneLoginState: 'code_sent',
+        pairingCode: data.code || null,
+        codeLength: data.codeLength || 0,
+        cooldownMs: data.cooldownMs || 0,
+      });
+    });
+
+    eventSource.addEventListener('whatsapp:phone_login_failed', (e) => {
+      const data = JSON.parse(e.data);
+      useStore.getState().setState({
+        phoneLoginState: 'failed',
+        phoneError: data.error || 'Phone login failed',
+      });
+    });
+
+    eventSource.onerror = () => {
+      eventSource.close();
+    };
+
+    return () => {
+      eventSource.close();
+    };
+  }, []);
+
   if (isCheckingStatus) {
     return (
       <div className="min-h-screen bg-gray-100 flex items-center justify-center">
