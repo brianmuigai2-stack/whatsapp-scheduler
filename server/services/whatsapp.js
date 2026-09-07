@@ -37,6 +37,7 @@ export default class WhatsAppService {
     this.maxReconnectAttempts = 5;
     this.isShuttingDown = false;
     this.connecting = false;
+    this.phoneLoginState = 'idle';
 
     if (!fs.existsSync(SESSION_DIR)) {
       fs.mkdirSync(SESSION_DIR, { recursive: true });
@@ -161,6 +162,193 @@ export default class WhatsAppService {
         this._scheduleReconnect();
       });
     }, delay);
+  }
+
+  /**
+   * Starts the phone number login flow by interacting with the WhatsApp Web page.
+   * Switches from QR code authentication to phone number entry.
+   */
+  async startPhoneLogin(phoneNumber) {
+    if (!this.client || !this.client.pupPage) {
+      throw new Error('WhatsApp client is not initialized');
+    }
+
+    if (this.phoneLoginState !== 'idle') {
+      throw new Error('Phone login is already in progress');
+    }
+
+    this.phoneLoginState = 'entering_phone';
+    const page = this.client.pupPage;
+    const cleanPhone = phoneNumber.replace(/[^\d]/g, '');
+
+    try {
+      await this._clickByText([
+        "can't scan", 'use your phone', 'link with phone',
+        'use phone number', "don't have a phone", 'can\'t scan a qr',
+        'use your phone number to link',
+      ]);
+
+      await page.waitForFunction(
+        () => {
+          const inputs = document.querySelectorAll('input');
+          for (const input of inputs) {
+            if (input.type === 'tel' || input.type === 'text' || input.type === 'number') {
+              const placeholder = (input.placeholder || '').toLowerCase();
+              if (placeholder.includes('phone') || placeholder.includes('number') || placeholder.includes('enter')) {
+                return true;
+              }
+            }
+          }
+          return false;
+        },
+        { timeout: 15000 }
+      );
+
+      await page.evaluate((phone) => {
+        const inputs = document.querySelectorAll('input[type="tel"], input[type="text"], input[type="number"]');
+        for (const input of inputs) {
+          const placeholder = (input.placeholder || '').toLowerCase();
+          if (placeholder.includes('phone') || placeholder.includes('number') || placeholder.includes('enter')) {
+            input.value = phone;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            break;
+          }
+        }
+      }, cleanPhone);
+
+      await this._clickByText(['next', 'send', 'continue', 'verify', 'proceed']);
+
+      await page.waitForFunction(
+        () => {
+          const inputs = document.querySelectorAll('input');
+          for (const input of inputs) {
+            if (input.type === 'number' || input.inputMode === 'numeric' || input.autocomplete === 'one-time-code') {
+              return true;
+            }
+          }
+          return false;
+        },
+        { timeout: 30000 }
+      );
+
+      this.phoneLoginState = 'waiting_for_code';
+      this.logger.info('Phone number submitted, waiting for verification code');
+
+      return { success: true, message: 'Verification code sent to your phone' };
+    } catch (error) {
+      this.logger.error({ err: error }, 'Phone login failed');
+      this.phoneLoginState = 'idle';
+      throw error;
+    }
+  }
+
+  /**
+   * Submits the verification code received on the user's phone.
+   */
+  async submitPhoneLoginCode(code) {
+    if (!this.client || !this.client.pupPage) {
+      throw new Error('WhatsApp client is not initialized');
+    }
+
+    if (this.phoneLoginState !== 'waiting_for_code') {
+      throw new Error('Phone login is not waiting for a verification code');
+    }
+
+    this.phoneLoginState = 'verifying';
+    const page = this.client.pupPage;
+
+    try {
+      await page.waitForSelector('input[type="number"], input[inputmode="numeric"], input[autocomplete="one-time-code"]', { timeout: 10000 });
+
+      const codeStr = String(code);
+      await page.evaluate((code) => {
+        const inputs = document.querySelectorAll('input[type="number"], input[inputmode="numeric"], input[autocomplete="one-time-code"]');
+        for (const input of inputs) {
+          input.value = code;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }, codeStr);
+
+      await this._clickByText(['verify', 'confirm', 'submit', 'done', 'login', 'sign in']);
+
+      await this._waitForReady(30000);
+
+      this.phoneLoginState = 'idle';
+      return { success: true, message: 'Login successful' };
+    } catch (error) {
+      this.logger.error({ err: error }, 'Phone code verification failed');
+      this.phoneLoginState = 'idle';
+      throw error;
+    }
+  }
+
+  _waitForReady(timeout = 30000) {
+    return new Promise((resolve, reject) => {
+      if (this.ready) {
+        resolve();
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        if (this.client) {
+          this.client.removeListener('ready', readyHandler);
+        }
+        reject(new Error('Timed out waiting for WhatsApp to become ready'));
+      }, timeout);
+
+      const readyHandler = () => {
+        clearTimeout(timer);
+        if (this.client) {
+          this.client.removeListener('ready', readyHandler);
+        }
+        resolve();
+      };
+
+      if (this.client) {
+        this.client.once('ready', readyHandler);
+      } else {
+        clearTimeout(timer);
+        reject(new Error('WhatsApp client was destroyed while waiting'));
+      }
+    });
+  }
+
+  async _clickByText(matchTexts) {
+    const page = this.client.pupPage;
+
+    await page.waitForFunction(
+      (texts) => {
+        const elements = Array.from(document.querySelectorAll('button, a, div, span'));
+        return elements.some(el => {
+          const text = (el.textContent || '').toLowerCase();
+          return texts.some(t => text.includes(t.toLowerCase()));
+        });
+      },
+      { timeout: 15000 },
+      matchTexts
+    );
+
+    const clicked = await page.evaluate(
+      (texts) => {
+        const elements = Array.from(document.querySelectorAll('button, a, div, span'));
+        const target = elements.find(el => {
+          const text = (el.textContent || '').toLowerCase();
+          return texts.some(t => text.includes(t.toLowerCase()));
+        });
+        if (target) {
+          target.click();
+          return true;
+        }
+        return false;
+      },
+      matchTexts
+    );
+
+    if (!clicked) {
+      throw new Error('Could not find phone login button on the page');
+    }
   }
 
   on(event, handler) {
