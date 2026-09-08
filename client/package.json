@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "date-fns": "^3.3.1",
+    "emoji-picker-react": "^4.20.2",
     "lucide-react": "^0.323.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",

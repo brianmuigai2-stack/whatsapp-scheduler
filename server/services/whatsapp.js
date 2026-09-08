@@ -671,8 +671,39 @@ export default class WhatsAppService {
     return { success: true, chatId };
   }
 
+  async sendMediaMessage(to, mediaUrl, mediaMimeType, caption, viewOnce) {
+    if (!this.isConnected()) throw new Error('WhatsApp is not connected');
+    if (!fs.existsSync(mediaUrl)) throw new Error(`Media file not found: ${mediaUrl}`);
+    const media = MessageMedia.fromFilePath(mediaUrl);
+    const opts = { caption: caption || '', sendMediaAsDocument: false, isViewOnce: viewOnce || false };
+    const chatId = to.includes('@') ? to : `${to}@c.us`;
+    await this.client.sendMessage(chatId, media, opts);
+    this.logger.info(`Media message sent to ${to}`);
+    return { success: true };
+  }
+
+  async sendMediaMessageById(chatId, mediaUrl, mediaMimeType, caption, viewOnce) {
+    if (!this.isConnected()) throw new Error('WhatsApp is not connected');
+    if (!fs.existsSync(mediaUrl)) throw new Error(`Media file not found: ${mediaUrl}`);
+    const media = MessageMedia.fromFilePath(mediaUrl);
+    const opts = { caption: caption || '', sendMediaAsDocument: false, isViewOnce: viewOnce || false };
+    await this.client.sendMessage(chatId, media, opts);
+    this.logger.info(`Media message sent to chat ${chatId}`);
+    return { success: true };
+  }
+
   async sendStatus(statusType, content, caption) {
     if (!this.isConnected()) throw new Error('WhatsApp is not connected');
+
+    // Patch the missing gating function once — it's safe to call repeatedly
+    await this.client.pupPage.evaluate(() => {
+      try {
+        const g = window.require('WAWebStatusGatingUtils');
+        if (typeof g.canCheckStatusRankingPosterGating !== 'function') {
+          g.canCheckStatusRankingPosterGating = () => false;
+        }
+      } catch {}
+    });
 
     if (statusType === 'text') {
       await this.client.pupPage.evaluate(async (text) => {
@@ -694,36 +725,68 @@ export default class WhatsAppService {
         throw new Error(`Media file not found: ${content}`);
       }
 
-      await this.client.pupPage.evaluate(async (b64, mimeType, captionText) => {
-        // Patch the missing gating function so processMediaData doesn't throw
-        const gatingUtils = window.require('WAWebStatusGatingUtils');
-        if (typeof gatingUtils.canCheckStatusRankingPosterGating !== 'function') {
-          gatingUtils.canCheckStatusRankingPosterGating = () => false;
-        }
+      // Use the full WWebJS.sendMessage path now that the gating fn is patched
+      await this.client.pupPage.evaluate(
+        async (b64, mimeType, captionText, forceVoice) => {
+          // getChat uses findOrCreateLatestChat — creates status@broadcast if not in collection
+          const chat = await window.WWebJS.getChat('status@broadcast', { getAsModel: false });
+          if (!chat) throw new Error('Status broadcast chat not found');
 
-        const mediaObj = { data: b64, mimetype: mimeType, filename: 'status' };
-        const mediaOptions = await window.WWebJS.processMediaData(mediaObj, {
-          forceVoice: mimeType.startsWith('audio'),
-          sendToStatus: true,
-        });
-        mediaOptions.caption = captionText || '';
+          const mediaObj = { data: b64, mimetype: mimeType, filename: 'status' };
+          const mediaOptions = await window.WWebJS.processMediaData(mediaObj, {
+            forceVoice,
+            sendToStatus: true,
+          });
+          mediaOptions.caption = captionText || '';
 
-        const Msg = window.require('WAWebCollections').Msg.modelClass;
-        const msg = new Msg({
-          type: mediaOptions.type,
-          body: mediaOptions.preview,
-          mimetype: mimeType,
-          caption: captionText || '',
-          messageSecret: window.crypto.getRandomValues(new Uint8Array(32)),
-          cannotBeRanked: true,
-          ...mediaOptions,
-        });
+          // Conn.wid is always a proper WID object — no need for asUserWidOrThrow
+          const { getMaybeMePnUser, getMaybeMeLidUser } = window.require('WAWebUserPrefsMeUser');
+          const meWid = getMaybeMePnUser()
+            || getMaybeMeLidUser()
+            || window.require('WAWebConnModel').Conn.wid;
+          if (!meWid) throw new Error('Could not determine current user WID');
+          const newId = await window.require('WAWebMsgKey').newId();
+          const newMsgKey = new (window.require('WAWebMsgKey'))({
+            from: meWid,
+            to: chat.id,
+            id: newId,
+            participant: meWid,
+            selfDir: 'out',
+          });
 
-        const mediaUpdate = (data) =>
-          window.require('WAWebMediaUpdateMsg')(data, mediaOptions);
+          const mediaJson = mediaOptions.toJSON ? mediaOptions.toJSON() : {};
+          delete mediaJson.id; // prevent mediaOptions from overwriting the msg key
 
-        await window.require('WAWebSendStatusMsgAction').sendStatusMediaMsgAction(msg, mediaUpdate);
-      }, media.data, media.mimetype, caption || '');
+          const message = {
+            id: newMsgKey,
+            ack: 0,
+            body: mediaOptions.preview,
+            from: meWid,
+            to: chat.id,
+            local: true,
+            self: 'out',
+            t: parseInt(Date.now() / 1000),
+            isNewMsg: true,
+            messageSecret: window.crypto.getRandomValues(new Uint8Array(32)),
+            cannotBeRanked: true,
+            author: meWid,
+            ...mediaJson,
+          };
+
+          const Msg = window.require('WAWebCollections').Msg.modelClass;
+          const msg = new Msg(message);
+
+          const mediaUpdate = (data) =>
+            window.require('WAWebMediaUpdateMsg')(data, mediaOptions);
+
+          await window.require('WAWebSendStatusMsgAction')
+            .sendStatusMediaMsgAction(msg, mediaUpdate);
+        },
+        media.data,
+        media.mimetype,
+        caption || '',
+        statusType === 'audio',
+      );
     }
 
     this.logger.info(`Status posted (${statusType})`);

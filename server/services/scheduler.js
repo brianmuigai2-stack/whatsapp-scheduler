@@ -39,6 +39,12 @@ export default class SchedulerService {
               ? (message.media_mime_type.startsWith('video') ? 'video' : message.media_mime_type.startsWith('audio') ? 'audio' : 'image')
               : 'text';
             await whatsappService.sendStatus(statusType, content, message.caption);
+          } else if (message.media_url) {
+            if (message.chat_id) {
+              await whatsappService.sendMediaMessageById(message.chat_id, message.media_url, message.media_mime_type, message.caption, message.view_once);
+            } else {
+              await whatsappService.sendMediaMessage(message.phone_number, message.media_url, message.media_mime_type, message.caption, message.view_once);
+            }
           } else if (message.chat_id) {
             await whatsappService.sendMessageById(message.chat_id, message.message);
           } else {

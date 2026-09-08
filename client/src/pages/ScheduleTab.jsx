@@ -1,7 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useStore } from '../context/store';
 import { format, addDays, addHours, setHours, setMinutes } from 'date-fns';
-import { Send, Clock, Users, User, MessageSquare, Calendar, Loader2, Phone, Radio } from 'lucide-react';
+import { Send, Clock, Users, User, MessageSquare, Calendar, Loader2, Phone, Radio, Smile, Paperclip, X, Eye } from 'lucide-react';
+import EmojiPicker from 'emoji-picker-react';
 import Toast from '../components/Toast';
 
 function mergeById(...lists) {
@@ -25,6 +26,14 @@ export default function ScheduleTab() {
   const [scheduledTime, setScheduledTime] = useState('');
   const [quickSchedule, setQuickSchedule] = useState('');
   const [showSuccess, setShowSuccess] = useState(false);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [mediaFile, setMediaFile] = useState(null);
+  const [mediaPreview, setMediaPreview] = useState(null);
+  const [caption, setCaption] = useState('');
+  const [viewOnce, setViewOnce] = useState(false);
+  const textareaRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const emojiPickerRef = useRef(null);
 
   useEffect(() => {
     fetchContacts();
@@ -34,6 +43,41 @@ export default function ScheduleTab() {
     setScheduledDate(format(now, 'yyyy-MM-dd'));
     setScheduledTime(format(setMinutes(setHours(now, now.getHours() + 1), 0), 'HH:mm'));
   }, []);
+
+  useEffect(() => {
+    const handler = (e) => {
+      if (emojiPickerRef.current && !emojiPickerRef.current.contains(e.target)) {
+        setShowEmojiPicker(false);
+      }
+    };
+    if (showEmojiPicker) document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, [showEmojiPicker]);
+
+  const onEmojiClick = (emojiData) => {
+    const ta = textareaRef.current;
+    if (!ta) { setMessage(m => m + emojiData.emoji); return; }
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const newMsg = message.slice(0, start) + emojiData.emoji + message.slice(end);
+    setMessage(newMsg);
+    setTimeout(() => { ta.selectionStart = ta.selectionEnd = start + emojiData.emoji.length; ta.focus(); }, 0);
+  };
+
+  const handleMediaChange = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setMediaFile(file);
+    setMediaPreview(URL.createObjectURL(file));
+  };
+
+  const clearMedia = () => {
+    setMediaFile(null);
+    setMediaPreview(null);
+    setCaption('');
+    setViewOnce(false);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
 
   const getScheduledDateTime = () => {
     if (quickSchedule) {
@@ -98,7 +142,8 @@ export default function ScheduleTab() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!message.trim() || (!selectedContact && !selectedChat && !phoneNumber)) return;
+    if (!message.trim() && !mediaFile) return;
+    if (!selectedContact && !selectedChat && !phoneNumber) return;
 
     const scheduledDateTime = getScheduledDateTime();
     if (scheduledDateTime <= new Date()) return;
@@ -106,20 +151,39 @@ export default function ScheduleTab() {
     try {
       const selectedPhone = selectedContact?.phone || selectedContact?.number || phoneNumber;
       const selectedRecipientType = selectedChat?.type || (isGroup ? 'group' : 'contact');
-      await scheduleMessage({
-        phoneNumber: selectedChat ? null : selectedPhone,
-        chatId: selectedChat?.id || null,
-        isGroup,
-        recipientType: selectedRecipientType,
-        recipientName: selectedContact?.name || selectedChat?.name || selectedPhone,
-        message: message.trim(),
-        scheduledTime: scheduledDateTime.toISOString()
-      });
+
+      let payload;
+      if (mediaFile) {
+        payload = new FormData();
+        payload.append('scheduledTime', scheduledDateTime.toISOString());
+        payload.append('media', mediaFile);
+        if (message.trim()) payload.append('message', message.trim());
+        if (caption.trim()) payload.append('caption', caption.trim());
+        if (viewOnce) payload.append('viewOnce', 'true');
+        if (selectedChat) { payload.append('chatId', selectedChat.id); }
+        else { payload.append('phoneNumber', selectedPhone); }
+        payload.append('isGroup', String(isGroup));
+        payload.append('recipientType', selectedRecipientType);
+        payload.append('recipientName', selectedContact?.name || selectedChat?.name || selectedPhone);
+      } else {
+        payload = {
+          phoneNumber: selectedChat ? null : selectedPhone,
+          chatId: selectedChat?.id || null,
+          isGroup,
+          recipientType: selectedRecipientType,
+          recipientName: selectedContact?.name || selectedChat?.name || selectedPhone,
+          message: message.trim(),
+          scheduledTime: scheduledDateTime.toISOString(),
+        };
+      }
+
+      await scheduleMessage(payload);
       setMessage('');
       setSelectedContact(null);
       setSelectedChat(null);
       setPhoneNumber('');
       setQuickSchedule('');
+      clearMedia();
       setShowSuccess(true);
     } catch (err) {}
   };
@@ -148,10 +212,51 @@ export default function ScheduleTab() {
         <form onSubmit={handleSubmit} className="space-y-6">
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-2">Your Message</label>
-            <textarea value={message} onChange={(e) => setMessage(e.target.value)}
-              placeholder="Type your message here..." rows={4}
-              className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-whatsapp-green focus:border-transparent resize-none" />
+            <div className="relative">
+              <textarea ref={textareaRef} value={message} onChange={(e) => setMessage(e.target.value)}
+                placeholder={mediaFile ? 'Add a caption (optional)...' : 'Type your message here...'} rows={4}
+                className="w-full px-4 py-3 pr-20 border border-gray-200 rounded-xl focus:ring-2 focus:ring-whatsapp-green focus:border-transparent resize-none" />
+              <div className="absolute bottom-3 right-3 flex items-center gap-1">
+                <button type="button" onClick={() => setShowEmojiPicker(v => !v)}
+                  className="p-1.5 text-gray-400 hover:text-whatsapp-green rounded-lg transition-colors">
+                  <Smile className="w-5 h-5" />
+                </button>
+                <button type="button" onClick={() => fileInputRef.current?.click()}
+                  className="p-1.5 text-gray-400 hover:text-whatsapp-green rounded-lg transition-colors">
+                  <Paperclip className="w-5 h-5" />
+                </button>
+              </div>
+              {showEmojiPicker && (
+                <div ref={emojiPickerRef} className="absolute bottom-12 right-0 z-50">
+                  <EmojiPicker onEmojiClick={onEmojiClick} height={380} width={320} searchDisabled={false} skinTonesDisabled />
+                </div>
+              )}
+            </div>
+            <input ref={fileInputRef} type="file" accept="image/*,video/*,audio/*" onChange={handleMediaChange} className="hidden" />
             <p className="text-xs text-gray-400 mt-1">{message.length} characters</p>
+
+            {mediaFile && (
+              <div className="mt-3 border border-gray-200 rounded-xl p-3 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-medium text-gray-700 truncate max-w-xs">{mediaFile.name}</span>
+                  <button type="button" onClick={clearMedia} className="text-gray-400 hover:text-red-500 transition-colors"><X className="w-4 h-4" /></button>
+                </div>
+                {mediaFile.type.startsWith('image/') && <img src={mediaPreview} alt="preview" className="max-h-40 rounded-lg object-cover" />}
+                {mediaFile.type.startsWith('video/') && <video src={mediaPreview} controls className="max-h-40 rounded-lg w-full" />}
+                {mediaFile.type.startsWith('audio/') && <audio src={mediaPreview} controls className="w-full" />}
+                <input type="text" value={caption} onChange={(e) => setCaption(e.target.value)}
+                  placeholder="Add a caption..."
+                  className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-whatsapp-green focus:border-transparent" />
+                {!mediaFile.type.startsWith('audio/') && (
+                  <button type="button" onClick={() => setViewOnce(v => !v)}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+                      viewOnce ? 'bg-whatsapp-green text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}>
+                    <Eye className="w-4 h-4" /> View Once {viewOnce ? 'On' : 'Off'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div>
@@ -289,9 +394,9 @@ export default function ScheduleTab() {
             )}
           </div>
 
-          <button type="submit" disabled={loading || !message.trim() || (!selectedContact && !selectedChat && !phoneNumber)}
+          <button type="submit" disabled={loading || (!message.trim() && !mediaFile) || (!selectedContact && !selectedChat && !phoneNumber)}
             className={`w-full py-4 px-6 rounded-xl font-semibold text-white transition-all flex items-center justify-center gap-2 ${
-              loading || !message.trim() || (!selectedContact && !selectedChat && !phoneNumber) ? 'bg-gray-400 cursor-not-allowed' : 'bg-whatsapp-green hover:bg-whatsapp-dark'
+              loading || (!message.trim() && !mediaFile) || (!selectedContact && !selectedChat && !phoneNumber) ? 'bg-gray-400 cursor-not-allowed' : 'bg-whatsapp-green hover:bg-whatsapp-dark'
             }`}>
             {loading ? <><Loader2 className="w-5 h-5 animate-spin" /> Scheduling...</> : <><Send className="w-5 h-5" /> Schedule Message</>}
           </button>

@@ -304,7 +304,15 @@ export const useStore = create((set, get) => ({
   scheduleMessage: async (messageData) => {
     set({ loading: true, error: null });
     try {
-      const res = await apiFetch('/messages', { method: 'POST', body: JSON.stringify(messageData) });
+      let res;
+      if (messageData instanceof FormData) {
+        const token = localStorage.getItem('token');
+        const headers = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        res = await fetch(`${API_URL}/messages`, { method: 'POST', headers, credentials: 'include', body: messageData });
+      } else {
+        res = await apiFetch('/messages', { method: 'POST', body: JSON.stringify(messageData) });
+      }
       const data = await safeJson(res);
       await get().fetchMessages();
       return data.message;

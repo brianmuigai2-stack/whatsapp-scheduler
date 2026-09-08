@@ -57,6 +57,7 @@ async function ensureInit() {
       await qRaw(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_mime_type TEXT`).catch(() => {});
       await qRaw(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS caption TEXT`).catch(() => {});
       await qRaw(`ALTER TABLE messages ALTER COLUMN message DROP NOT NULL`).catch(() => {});
+      await qRaw(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS view_once BOOLEAN DEFAULT FALSE`).catch(() => {});
       await qRaw(`CREATE TABLE IF NOT EXISTS contacts (
         id TEXT PRIMARY KEY,
         user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
@@ -107,6 +108,10 @@ export default class MessageDatabase {
       [id, userId, phoneNumber, chatId, isGroup, type, recipientName, message, scheduledTime, statusType, mediaUrl, mediaMimeType, caption]
     );
     return rows[0];
+  }
+
+  async setViewOnce(id) {
+    await q(`UPDATE messages SET view_once = TRUE WHERE id = $1`, [id]);
   }
 
   async getMessage(id, userId) {
