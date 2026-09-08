@@ -15,11 +15,11 @@ const SESSION_DIR = path.join(__dirname, '../../.sessions');
 
 const CHROME_CANDIDATES = [
   process.env.PUPPETEER_EXECUTABLE_PATH,
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
+  '/snap/bin/chromium',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
-  '/snap/bin/chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
 ];
 
 const execAsync = promisify(exec);
@@ -81,6 +81,7 @@ export default class WhatsAppService {
       if (!options.force) return;
       try { await this.client.destroy(); } catch {}
       this._cleanupClient();
+      await new Promise(r => setTimeout(r, 2000));
     }
 
     this.connecting = true;
@@ -93,7 +94,14 @@ export default class WhatsAppService {
       authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
       puppeteer: {
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--disable-web-security',
+          '--no-first-run',
+        ],
         ...(executablePath ? { executablePath } : {}),
       },
     };
@@ -321,7 +329,14 @@ export default class WhatsAppService {
       },
       puppeteer: {
         headless: true,
-        args: ['--no-sandbox', '--disable-setuid-sandbox'],
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+          '--disable-web-security',
+          '--no-first-run',
+        ],
         ...(executablePath ? { executablePath } : {}),
       },
     });

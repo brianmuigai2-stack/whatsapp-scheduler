@@ -63,10 +63,11 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: err.message });
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   logger.info(`Server running on port ${PORT}`);
   schedulerService.start();
   whatsappService.cleanupOldSessions();
+  await new Promise(r => setTimeout(r, 1000));
   whatsappService.initialize().then(() => {
     logger.info('WhatsApp client initialization started');
   }).catch(err => {
