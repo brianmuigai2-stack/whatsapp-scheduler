@@ -1,44 +1,54 @@
 import cron from 'node-cron';
 
 export default class SchedulerService {
-  constructor(whatsappService, db, logger) {
-    this.whatsappService = whatsappService;
+  constructor(whatsappInstances, db, logger) {
+    this.whatsappInstances = whatsappInstances; // Map<userId, WhatsAppService>
     this.db = db;
     this.logger = logger;
     this.runningJobs = new Map();
   }
 
   start() {
-    this.cronJob = cron.schedule('* * * * *', async () => {
-      await this.processScheduledMessages();
-    });
+    this.cronJob = cron.schedule('* * * * *', () => this.processScheduledMessages());
     this.logger.info('Scheduler started');
   }
 
   stop() {
     if (this.cronJob) this.cronJob.stop();
     this.runningJobs.clear();
-    this.logger.info('Scheduler stopped');
   }
 
   async processScheduledMessages() {
     try {
-      const messages = this.db.getDueMessages();
+      const messages = await this.db.getDueMessages();
       for (const message of messages) {
         if (this.runningJobs.has(message.id)) continue;
         this.runningJobs.set(message.id, true);
 
+        const whatsappService = this.whatsappInstances.get(message.user_id);
+        if (!whatsappService || !whatsappService.isConnected()) {
+          await this.db.markMessageAsFailed(message.id, 'WhatsApp not connected for this user');
+          this.runningJobs.delete(message.id);
+          continue;
+        }
+
         try {
-          if (message.chat_id) {
-            await this.whatsappService.sendMessageById(message.chat_id, message.message);
+          if (message.status_type === 'status') {
+            const content = message.media_url || message.message;
+            const statusType = message.media_mime_type
+              ? (message.media_mime_type.startsWith('video') ? 'video' : message.media_mime_type.startsWith('audio') ? 'audio' : 'image')
+              : 'text';
+            await whatsappService.sendStatus(statusType, content, message.caption);
+          } else if (message.chat_id) {
+            await whatsappService.sendMessageById(message.chat_id, message.message);
           } else {
-            await this.whatsappService.sendMessage(message.phone_number, message.message);
+            await whatsappService.sendMessage(message.phone_number, message.message);
           }
-          this.db.markMessageAsSent(message.id);
-          this.logger.info(`Scheduled message ${message.id} sent successfully`);
+          await this.db.markMessageAsSent(message.id);
+          this.logger.info(`Scheduled message ${message.id} sent`);
         } catch (error) {
-          this.logger.error(`Failed to send scheduled message ${message.id}:`, error);
-          this.db.markMessageAsFailed(message.id, error.message);
+          this.logger.error(`Failed to send message ${message.id}:`, error);
+          await this.db.markMessageAsFailed(message.id, error.message);
         } finally {
           this.runningJobs.delete(message.id);
         }
@@ -48,12 +58,11 @@ export default class SchedulerService {
     }
   }
 
-  scheduleMessage(messageId, scheduledTime) {
-    this.logger.info(`Message ${messageId} scheduled for ${scheduledTime}`);
+  scheduleMessage(messageId) {
+    this.logger.info(`Message ${messageId} queued`);
   }
 
   cancelScheduledMessage(messageId) {
     this.runningJobs.delete(messageId);
-    this.logger.info(`Cancelled scheduled message ${messageId}`);
   }
 }

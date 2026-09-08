@@ -2,23 +2,40 @@ import { create } from 'zustand';
 
 const API_URL = '/api';
 
+function getToken() {
+  return localStorage.getItem('token');
+}
+
+function saveToken(token) {
+  if (token) localStorage.setItem('token', token);
+}
+
+function authHeaders() {
+  const token = getToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  return headers;
+}
+
 async function safeJson(res) {
-  if (!res.ok) {
-    const text = await res.text();
-    let error = `HTTP ${res.status}`;
-    try {
-      const data = JSON.parse(text);
-      error = data.error || error;
-    } catch {
-      // ignore JSON parse error for error response
-    }
-    throw new Error(error);
-  }
   const text = await res.text();
   if (!text.trim()) {
-    throw new Error('Server returned empty response');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return null;
   }
-  return JSON.parse(text);
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error('Invalid JSON response'); }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (data.token) saveToken(data.token);
+  return data;
+}
+
+async function apiFetch(url, options = {}) {
+  return fetch(`${API_URL}${url}`, {
+    ...options,
+    headers: { ...authHeaders(), ...(options.headers || {}) },
+    credentials: 'include',
+  });
 }
 
 export const useStore = create((set, get) => ({
@@ -37,16 +54,31 @@ export const useStore = create((set, get) => ({
   chats: [],
   channels: [],
   messages: [],
+  statuses: [],
   loading: false,
   error: null,
 
+  setState: (partial) => set(partial),
   setError: (error) => set({ error }),
   clearError: () => set({ error: null }),
+
+  _sessionPromise: null,
+  ensureSession: async () => {
+    if (getToken()) return;
+    const state = get();
+    if (state._sessionPromise) return state._sessionPromise;
+    const promise = apiFetch('/auth/session', { method: 'POST' })
+      .then(safeJson)
+      .finally(() => set({ _sessionPromise: null }));
+    set({ _sessionPromise: promise });
+    return promise;
+  },
 
   initialCheckStatus: async () => {
     set({ isCheckingStatus: true, error: null });
     try {
-      const res = await fetch(`${API_URL}/whatsapp/status`);
+      await get().ensureSession();
+      const res = await apiFetch('/whatsapp/status');
       const data = await safeJson(res);
       set({
         isConnected: data.connected,
@@ -62,10 +94,9 @@ export const useStore = create((set, get) => ({
       });
 
       if (!data.connected && !data.qrCode && !data.connecting && !get().connecting
-          && ['idle', 'connected', 'failed'].includes(get().phoneLoginState || 'idle')) {
+          && get().phoneLoginState === 'idle') {
         await get().connect();
       }
-
       return data;
     } catch (error) {
       set({ error: error.message });
@@ -77,7 +108,8 @@ export const useStore = create((set, get) => ({
 
   checkStatus: async () => {
     try {
-      const res = await fetch(`${API_URL}/whatsapp/status`);
+      await get().ensureSession();
+      const res = await apiFetch('/whatsapp/status');
       const data = await safeJson(res);
       set({
         isConnected: data.connected,
@@ -91,12 +123,11 @@ export const useStore = create((set, get) => ({
         cooldownMs: data.cooldownMs || 0,
         phoneError: null,
       });
-
+      // Only auto-connect when truly idle — never when connecting, showing QR, or in phone-login flow
       if (!data.connected && !data.qrCode && !data.connecting && !get().connecting
-          && ['idle', 'connected', 'failed'].includes(get().phoneLoginState || 'idle')) {
+          && get().phoneLoginState === 'idle') {
         await get().connect();
       }
-
       return data;
     } catch (error) {
       set({ error: error.message });
@@ -107,17 +138,11 @@ export const useStore = create((set, get) => ({
   phoneLogin: async (phoneNumber) => {
     set({ phoneLoginState: 'requesting_code', phoneError: null });
     try {
-      const res = await fetch(`${API_URL}/whatsapp/phone-login`, {
+      const res = await apiFetch('/whatsapp/phone-login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phoneNumber }),
       });
       const data = await safeJson(res);
-      if (!res.ok) {
-        const err = new Error(data.error || 'Phone login failed');
-        err.code = data.code;
-        throw err;
-      }
       set({
         phoneLoginState: data.phoneLoginState || 'code_sent',
         phoneNumber: data.phoneNumber || phoneNumber,
@@ -136,14 +161,8 @@ export const useStore = create((set, get) => ({
   resendPhoneCode: async () => {
     set({ phoneError: null });
     try {
-      const res = await fetch(`${API_URL}/whatsapp/phone-login/resend`, { method: 'POST' });
+      const res = await apiFetch('/whatsapp/phone-login/resend', { method: 'POST' });
       const data = await safeJson(res);
-      if (!res.ok) {
-        const err = new Error(data.error || 'Could not resend code');
-        err.code = data.code;
-        err.cooldownMs = data.cooldownMs || 0;
-        throw err;
-      }
       set({
         phoneLoginState: data.phoneLoginState || 'code_sent',
         pairingCode: data.code || null,
@@ -159,28 +178,17 @@ export const useStore = create((set, get) => ({
   },
 
   changeNumber: async () => {
-    try {
-      await fetch(`${API_URL}/whatsapp/phone-login/cancel`, { method: 'POST' });
-    } catch {}
-    set({
-      phoneLoginState: 'idle',
-      phoneNumber: null,
-      pairingCode: null,
-      codeLength: 0,
-      codeExpiresAt: null,
-      cooldownMs: 0,
-      phoneError: null,
-    });
+    try { await apiFetch('/whatsapp/phone-login/cancel', { method: 'POST' }); } catch {}
+    set({ phoneLoginState: 'idle', phoneNumber: null, pairingCode: null, codeLength: 0, codeExpiresAt: null, cooldownMs: 0, phoneError: null });
   },
 
-  resetPhoneLogin: () => {
-    set({ phoneLoginState: 'idle', phoneError: null });
-  },
+  resetPhoneLogin: () => set({ phoneLoginState: 'idle', phoneError: null }),
 
   connect: async () => {
+    if (get().connecting || get().isConnected) return null;
     set({ connecting: true, error: null, phoneLoginState: 'idle' });
     try {
-      const res = await fetch(`${API_URL}/whatsapp/connect`, { method: 'POST' });
+      const res = await apiFetch('/whatsapp/connect', { method: 'POST' });
       const data = await safeJson(res);
       if (data.connected) set({ isConnected: true, qrCode: null, connecting: false });
       return data;
@@ -192,21 +200,8 @@ export const useStore = create((set, get) => ({
 
   disconnect: async () => {
     try {
-      await fetch(`${API_URL}/whatsapp/disconnect`, { method: 'POST' });
-      set({
-        isConnected: false,
-        qrCode: null,
-        contacts: [],
-        chats: [],
-        channels: [],
-        phoneLoginState: 'idle',
-        phoneNumber: null,
-        pairingCode: null,
-        codeLength: 0,
-        codeExpiresAt: null,
-        cooldownMs: 0,
-        phoneError: null,
-      });
+      await apiFetch('/whatsapp/disconnect', { method: 'POST' });
+      set({ isConnected: false, qrCode: null, contacts: [], chats: [], channels: [], phoneLoginState: 'idle', phoneNumber: null, pairingCode: null, codeLength: 0, codeExpiresAt: null, cooldownMs: 0, phoneError: null });
     } catch (error) {
       set({ error: error.message });
     }
@@ -214,9 +209,8 @@ export const useStore = create((set, get) => ({
 
   fetchContacts: async () => {
     try {
-      const res = await fetch(`${API_URL}/whatsapp/contacts`);
+      const res = await apiFetch('/whatsapp/contacts');
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || 'Failed to fetch contacts');
       set({ contacts: data.contacts });
       return data.contacts;
     } catch (error) {
@@ -227,9 +221,8 @@ export const useStore = create((set, get) => ({
 
   fetchChats: async () => {
     try {
-      const res = await fetch(`${API_URL}/whatsapp/chats`);
+      const res = await apiFetch('/whatsapp/chats');
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || 'Failed to fetch chats');
       set({ chats: data.chats });
       return data.chats;
     } catch (error) {
@@ -240,9 +233,8 @@ export const useStore = create((set, get) => ({
 
   fetchChannels: async () => {
     try {
-      const res = await fetch(`${API_URL}/whatsapp/channels`);
+      const res = await apiFetch('/whatsapp/channels');
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || 'Failed to fetch channels');
       set({ channels: data.channels });
       return data.channels;
     } catch (error) {
@@ -253,7 +245,7 @@ export const useStore = create((set, get) => ({
 
   fetchMessages: async () => {
     try {
-      const res = await fetch(`${API_URL}/messages`);
+      const res = await apiFetch('/messages');
       const data = await safeJson(res);
       set({ messages: data.messages });
       return data.messages;
@@ -263,16 +255,57 @@ export const useStore = create((set, get) => ({
     }
   },
 
+  fetchStatuses: async () => {
+    try {
+      const res = await apiFetch('/statuses');
+      const data = await safeJson(res);
+      set({ statuses: data.statuses });
+      return data.statuses;
+    } catch (error) {
+      set({ error: error.message });
+      return [];
+    }
+  },
+
+  scheduleStatus: async (formData) => {
+    set({ loading: true, error: null });
+    try {
+      const token = localStorage.getItem('token');
+      const headers = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const res = await fetch(`${API_URL}/statuses`, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: formData,
+      });
+      const data = await safeJson(res);
+      await get().fetchStatuses();
+      return data.status;
+    } catch (error) {
+      set({ error: error.message });
+      throw error;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  deleteStatus: async (id) => {
+    try {
+      const res = await apiFetch(`/statuses/${id}`, { method: 'DELETE' });
+      await safeJson(res);
+      await get().fetchStatuses();
+    } catch (error) {
+      set({ error: error.message });
+      throw error;
+    }
+  },
+
   scheduleMessage: async (messageData) => {
     set({ loading: true, error: null });
     try {
-      const res = await fetch(`${API_URL}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(messageData)
-      });
+      const res = await apiFetch('/messages', { method: 'POST', body: JSON.stringify(messageData) });
       const data = await safeJson(res);
-      if (!res.ok) throw new Error(data.error || 'Failed to schedule message');
       await get().fetchMessages();
       return data.message;
     } catch (error) {
@@ -285,7 +318,7 @@ export const useStore = create((set, get) => ({
 
   cancelMessage: async (id) => {
     try {
-      const res = await fetch(`${API_URL}/messages/${id}/cancel`, { method: 'POST' });
+      const res = await apiFetch(`/messages/${id}/cancel`, { method: 'POST' });
       await safeJson(res);
       await get().fetchMessages();
     } catch (error) {
@@ -296,12 +329,12 @@ export const useStore = create((set, get) => ({
 
   deleteMessage: async (id) => {
     try {
-      const res = await fetch(`${API_URL}/messages/${id}`, { method: 'DELETE' });
+      const res = await apiFetch(`/messages/${id}`, { method: 'DELETE' });
       await safeJson(res);
       await get().fetchMessages();
     } catch (error) {
       set({ error: error.message });
       throw error;
     }
-  }
+  },
 }));

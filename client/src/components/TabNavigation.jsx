@@ -1,8 +1,9 @@
 import { NavLink, useLocation } from 'react-router-dom';
-import { Calendar, List, Users } from 'lucide-react';
+import { Calendar, List, Users, Radio } from 'lucide-react';
 
 const tabs = [
   { id: 'schedule', label: 'Schedule', icon: Calendar, to: '/schedule' },
+  { id: 'status', label: 'Status', icon: Radio, to: '/status' },
   { id: 'messages', label: 'Messages', icon: List, to: '/messages' },
   { id: 'contacts', label: 'Contacts', icon: Users, to: '/contacts' },
 ];

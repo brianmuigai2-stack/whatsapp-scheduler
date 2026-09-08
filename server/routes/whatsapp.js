@@ -1,16 +1,28 @@
 import express from 'express';
+import WhatsAppService from '../services/whatsapp.js';
+import { authenticate } from '../middleware/auth.js';
+
 const router = express.Router();
 
-router.get('/status', async (req, res) => {
+function getOrCreateInstance(req) {
+  const { whatsappInstances, logger } = req.app.locals;
+  const userId = req.user.id;
+  if (!whatsappInstances.has(userId)) {
+    whatsappInstances.set(userId, new WhatsAppService(logger, userId));
+  }
+  return whatsappInstances.get(userId);
+}
+
+router.get('/status', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    const qrCode = await whatsappService.getQRCode();
-    const phoneStatus = whatsappService.getPhoneLoginStatus();
+    const svc = getOrCreateInstance(req);
+    const qrCode = await svc.getQRCode();
+    const phoneStatus = svc.getPhoneLoginStatus();
     res.json({
-      connected: whatsappService.isConnected(),
+      connected: svc.isConnected(),
       qrCode,
-      ready: whatsappService.ready,
-      connecting: whatsappService.connecting,
+      ready: svc.ready,
+      connecting: svc.connecting,
       phoneLoginState: phoneStatus.state,
       phoneNumber: phoneStatus.phoneNumber,
       pairingCode: phoneStatus.code,
@@ -23,143 +35,111 @@ router.get('/status', async (req, res) => {
   }
 });
 
-router.post('/connect', async (req, res) => {
+router.post('/connect', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    if (whatsappService.isConnected()) {
-      return res.json({ message: 'Already connected', connected: true });
-    }
-    whatsappService.isShuttingDown = false;
-    whatsappService.reconnectAttempts = 0;
-    await whatsappService.initialize();
+    const svc = getOrCreateInstance(req);
+    if (svc.isConnected()) return res.json({ message: 'Already connected', connected: true });
+    if (svc.connecting) return res.json({ message: 'Already connecting', connected: false, connecting: true });
+    svc.isShuttingDown = false;
+    svc.reconnectAttempts = 0;
+    await svc.initialize();
     res.json({ message: 'Connection initiated', connected: false });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-router.post('/phone-login', async (req, res) => {
+router.post('/phone-login', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
+    const svc = getOrCreateInstance(req);
     const { phoneNumber } = req.body;
-    if (!phoneNumber) {
-      return res.status(400).json({ error: 'Phone number is required', code: 'PHONE_REQUIRED' });
-    }
-    if (whatsappService.isConnected()) {
-      return res.json({ message: 'Already connected', connected: true });
-    }
-    whatsappService.isShuttingDown = false;
-    whatsappService.reconnectAttempts = 0;
-
-    const result = await whatsappService.startPhoneLogin(phoneNumber);
-    const status = whatsappService.getPhoneLoginStatus();
-    res.json({
-      ...result,
-      connected: false,
-      phoneLoginState: status.state,
-      codeLength: status.codeLength,
-      cooldownMs: status.cooldownMs,
-    });
+    if (!phoneNumber) return res.status(400).json({ error: 'Phone number is required', code: 'PHONE_REQUIRED' });
+    if (svc.isConnected()) return res.json({ message: 'Already connected', connected: true });
+    svc.isShuttingDown = false;
+    svc.reconnectAttempts = 0;
+    const result = await svc.startPhoneLogin(phoneNumber);
+    const status = svc.getPhoneLoginStatus();
+    res.json({ ...result, connected: false, phoneLoginState: status.state, codeLength: status.codeLength, cooldownMs: status.cooldownMs });
   } catch (error) {
-    const status = (error && error.code === 'RATE_LIMITED')
-      ? 429
-      : (error && error.code === 'INVALID_PHONE_NUMBER')
-        ? 400
-        : (error && error.code === 'PHONE_LOGIN_IN_PROGRESS')
-          ? 409
-          : 500;
-    res.status(status).json({
-      error: error.message,
-      code: error.code || 'PHONE_LOGIN_FAILED',
-      cooldownMs: error.cooldownMs || 0,
-    });
+    const statusCode = error.code === 'RATE_LIMITED' ? 429
+      : error.code === 'INVALID_PHONE_NUMBER' ? 400
+      : error.code === 'PHONE_LOGIN_IN_PROGRESS' ? 409 : 500;
+    res.status(statusCode).json({ error: error.message, code: error.code || 'PHONE_LOGIN_FAILED', cooldownMs: error.cooldownMs || 0 });
   }
 });
 
-router.post('/phone-login/resend', async (req, res) => {
+router.post('/phone-login/resend', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    const result = await whatsappService.resendPairingCode();
-    const status = whatsappService.getPhoneLoginStatus();
-    res.json({
-      ...result,
-      connected: false,
-      phoneLoginState: status.state,
-      codeLength: status.codeLength,
-      cooldownMs: status.cooldownMs,
-    });
+    const svc = getOrCreateInstance(req);
+    const result = await svc.resendPairingCode();
+    const status = svc.getPhoneLoginStatus();
+    res.json({ ...result, connected: false, phoneLoginState: status.state, codeLength: status.codeLength, cooldownMs: status.cooldownMs });
   } catch (error) {
-    const status = (error && error.code === 'RATE_LIMITED')
-      ? 429
-      : 500;
-    res.status(status).json({
-      error: error.message,
-      code: error.code || 'RESEND_FAILED',
-      cooldownMs: error.cooldownMs || 0,
-    });
+    res.status(error.code === 'RATE_LIMITED' ? 429 : 500).json({ error: error.message, code: error.code || 'RESEND_FAILED', cooldownMs: error.cooldownMs || 0 });
   }
 });
 
-router.post('/phone-login/cancel', async (req, res) => {
+router.post('/phone-login/cancel', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    await whatsappService.cancelPhoneLogin();
+    const svc = getOrCreateInstance(req);
+    await svc.cancelPhoneLogin();
     res.json({ message: 'Phone login cancelled' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-router.post('/disconnect', async (req, res) => {
+router.post('/disconnect', authenticate, async (req, res) => {
   try {
-    await req.app.locals.whatsappService.logout();
+    const svc = getOrCreateInstance(req);
+    await svc.logout();
     res.json({ message: 'Disconnected successfully' });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-router.get('/contacts', async (req, res) => {
+router.get('/contacts', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    if (!whatsappService.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
-    const contacts = await whatsappService.getContacts();
+    const svc = getOrCreateInstance(req);
+    if (!svc.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
+    const contacts = await svc.getContacts();
     res.json({ contacts });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-router.get('/chats', async (req, res) => {
+router.get('/chats', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    if (!whatsappService.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
-    const chats = await whatsappService.getChats();
+    const svc = getOrCreateInstance(req);
+    if (!svc.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
+    const chats = await svc.getChats();
     res.json({ chats });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-router.get('/channels', async (req, res) => {
+router.get('/channels', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
-    if (!whatsappService.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
-    const channels = await whatsappService.getChannels();
+    const svc = getOrCreateInstance(req);
+    if (!svc.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
+    const channels = await svc.getChannels();
     res.json({ channels });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-router.post('/send', async (req, res) => {
+router.post('/send', authenticate, async (req, res) => {
   try {
-    const { whatsappService } = req.app.locals;
+    const svc = getOrCreateInstance(req);
     const { phone, message, chatId } = req.body;
-    if (!whatsappService.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
+    if (!svc.isConnected()) return res.status(400).json({ error: 'WhatsApp is not connected' });
     if (!message) return res.status(400).json({ error: 'Message is required' });
-    if (chatId) await whatsappService.sendMessageById(chatId, message);
-    else if (phone) await whatsappService.sendMessage(phone, message);
+    if (chatId) await svc.sendMessageById(chatId, message);
+    else if (phone) await svc.sendMessage(phone, message);
     else return res.status(400).json({ error: 'Either phone or chatId is required' });
     res.json({ success: true });
   } catch (error) {

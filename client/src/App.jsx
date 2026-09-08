@@ -7,19 +7,24 @@ import TabNavigation from './components/TabNavigation';
 import ScheduleTab from './pages/ScheduleTab';
 import MessagesTab from './pages/MessagesTab';
 import ContactsTab from './pages/ContactsTab';
+import StatusTab from './pages/StatusTab';
 import Toast from './components/Toast';
 
 function AppContent() {
-  const { isConnected, isCheckingStatus, initialCheckStatus, checkStatus, error, clearError } = useStore();
+  const { isConnected, isCheckingStatus, initialCheckStatus, checkStatus, error, clearError, setState } = useStore();
 
   useEffect(() => {
-    initialCheckStatus();
-    const interval = setInterval(checkStatus, 5000);
+    let interval;
+    initialCheckStatus().finally(() => {
+      interval = setInterval(checkStatus, 5000);
+    });
     return () => clearInterval(interval);
-  }, [initialCheckStatus, checkStatus]);
+  }, []);
 
   useEffect(() => {
-    const eventSource = new EventSource('/api/events');
+    const token = localStorage.getItem('token');
+    const userId = token ? JSON.parse(atob(token.split('.')[1])).id : '';
+    const eventSource = new EventSource(`/api/events${userId ? `?userId=${userId}` : ''}`);
 
     eventSource.addEventListener('whatsapp:disconnected', () => {
       useStore.getState().setState({
@@ -99,6 +104,7 @@ function AppContent() {
             <Routes>
               <Route path="/" element={<Navigate to="/schedule" replace />} />
               <Route path="/schedule" element={<ScheduleTab />} />
+              <Route path="/status" element={<StatusTab />} />
               <Route path="/messages" element={<MessagesTab />} />
               <Route path="/contacts" element={<ContactsTab />} />
               <Route path="*" element={<Navigate to="/schedule" replace />} />

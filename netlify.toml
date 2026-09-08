@@ -1,0 +1,14 @@
+[build]
+  base = "client"
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "20"
+
+# SPA fallback. Do not proxy /api here — WhatsApp Web (QR, pairing, scheduler)
+# cannot run on Netlify. Point the client at your Node API with VITE_API_URL.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

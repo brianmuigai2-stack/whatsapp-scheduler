@@ -1,5 +1,5 @@
 import pkg from 'whatsapp-web.js';
-const { Client, LocalAuth, Events } = pkg;
+const { Client, LocalAuth, Events, MessageMedia } = pkg;
 import qrcode from 'qrcode';
 import fs from 'fs';
 import path from 'path';
@@ -26,17 +26,25 @@ const execAsync = promisify(exec);
 
 async function killStaleChrome(sessionDir, logger) {
   try {
-    const sessionName = path.basename(sessionDir);
     const escapedSessionDir = sessionDir.replace(/'/g, "'\\''");
     const commands = [
-      `pkill -f "chromium.*${sessionName}" 2>/dev/null || true`,
-      `pkill -f "chrome.*${sessionName}" 2>/dev/null || true`,
       `pkill -f "user-data-dir=${escapedSessionDir}" 2>/dev/null || true`,
+      `pkill -f "chromium.*${path.basename(sessionDir)}" 2>/dev/null || true`,
+      `pkill -f "chrome.*${path.basename(sessionDir)}" 2>/dev/null || true`,
     ];
     for (const cmd of commands) {
       try { await execAsync(cmd); } catch {}
     }
-    await new Promise(r => setTimeout(r, 500));
+    // Wait for processes to die
+    await new Promise(r => setTimeout(r, 1000));
+    // Clean lock files
+    const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+    const defaultDir = path.join(sessionDir, 'Default');
+    for (const dir of [sessionDir, defaultDir]) {
+      for (const f of lockFiles) {
+        try { fs.rmSync(path.join(dir, f)); } catch {}
+      }
+    }
   } catch (error) {
     logger.warn({ err: error }, 'Failed to kill stale Chrome');
   }
@@ -50,8 +58,9 @@ function resolveChromeExecutablePath() {
 }
 
 export default class WhatsAppService {
-  constructor(logger) {
+  constructor(logger, userId) {
     this.logger = logger;
+    this.userId = userId;
     this.client = null;
     this.qrCode = null;
     this.ready = false;
@@ -86,12 +95,13 @@ export default class WhatsAppService {
 
     this.connecting = true;
 
-    await killStaleChrome(SESSION_DIR, this.logger);
+    const sessionDir = path.join(SESSION_DIR, `session-${this.userId || 'default'}`);
+    await killStaleChrome(sessionDir, this.logger);
 
     const executablePath = resolveChromeExecutablePath();
 
     const clientOptions = {
-      authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
+      authStrategy: new LocalAuth({ clientId: this.userId || 'default', dataPath: SESSION_DIR }),
       puppeteer: {
         headless: true,
         args: [
@@ -161,6 +171,7 @@ export default class WhatsAppService {
         code,
         codeLength: code.length,
         cooldownMs: this.resendCooldownMs,
+        userId: this.userId,
       });
       if (this._codeResolve) {
         const resolve = this._codeResolve;
@@ -181,14 +192,14 @@ export default class WhatsAppService {
       this.codeExpiresAt = null;
       this.logger.info('WhatsApp is ready!');
       if (this.eventHandlers.ready) this.eventHandlers.ready();
-      serverEvents.emit('whatsapp:connected', { connected: true });
+      serverEvents.emit('whatsapp:connected', { connected: true, userId: this.userId });
     });
 
     this.client.on('disconnected', () => {
       this.logger.info('WhatsApp disconnected');
       this._handleDisconnection();
       if (this.eventHandlers.disconnected) this.eventHandlers.disconnected();
-      serverEvents.emit('whatsapp:disconnected', { connected: false });
+      serverEvents.emit('whatsapp:disconnected', { connected: false, userId: this.userId });
     });
   }
 
@@ -316,12 +327,13 @@ export default class WhatsAppService {
     this.codeRequestedAt = Date.now();
     this.phoneLoginError = null;
 
-    await killStaleChrome(SESSION_DIR, this.logger);
+    const sessionDir = path.join(SESSION_DIR, `session-${this.userId || 'default'}`);
+    await killStaleChrome(sessionDir, this.logger);
 
     const executablePath = resolveChromeExecutablePath();
 
     this.client = new Client({
-      authStrategy: new LocalAuth({ dataPath: SESSION_DIR }),
+      authStrategy: new LocalAuth({ clientId: this.userId || 'default', dataPath: SESSION_DIR }),
       pairWithPhoneNumber: {
         phoneNumber,
         showNotification: true,
@@ -437,6 +449,7 @@ export default class WhatsAppService {
       serverEvents.emit('whatsapp:phone_login_failed', {
         error: error.message,
         code: error.code || 'PHONE_LOGIN_FAILED',
+        userId: this.userId,
       });
       throw error;
     }
@@ -466,6 +479,7 @@ export default class WhatsAppService {
       serverEvents.emit('whatsapp:phone_login_failed', {
         error: error.message,
         code: error.code || 'RESEND_FAILED',
+        userId: this.userId,
       });
       throw error;
     }
@@ -655,6 +669,65 @@ export default class WhatsAppService {
     await this.client.sendMessage(chatId, message);
     this.logger.info(`Message sent to chat ${chatId}`);
     return { success: true, chatId };
+  }
+
+  async sendStatus(statusType, content, caption) {
+    if (!this.isConnected()) throw new Error('WhatsApp is not connected');
+
+    if (statusType === 'text') {
+      await this.client.pupPage.evaluate(async (text) => {
+        await window.require('WAWebSendStatusMsgAction').sendStatusTextMsgAction({
+          color: 0xff7acca5,
+          font: 0,
+          text,
+        });
+      }, content);
+    } else {
+      let media;
+      if (content.startsWith('data:')) {
+        const [header, data] = content.split(',');
+        const mimeType = header.match(/:(.*?);/)[1];
+        media = new MessageMedia(mimeType, data);
+      } else if (fs.existsSync(content)) {
+        media = MessageMedia.fromFilePath(content);
+      } else {
+        throw new Error(`Media file not found: ${content}`);
+      }
+
+      await this.client.pupPage.evaluate(async (b64, mimeType, captionText) => {
+        // Patch the missing gating function so processMediaData doesn't throw
+        const gatingUtils = window.require('WAWebStatusGatingUtils');
+        if (typeof gatingUtils.canCheckStatusRankingPosterGating !== 'function') {
+          gatingUtils.canCheckStatusRankingPosterGating = () => false;
+        }
+
+        const mediaObj = { data: b64, mimetype: mimeType, filename: 'status' };
+        const mediaOptions = await window.WWebJS.processMediaData(mediaObj, {
+          forceVoice: mimeType.startsWith('audio'),
+          sendToStatus: true,
+        });
+        mediaOptions.caption = captionText || '';
+
+        const Msg = window.require('WAWebCollections').Msg.modelClass;
+        const msg = new Msg({
+          type: mediaOptions.type,
+          body: mediaOptions.preview,
+          mimetype: mimeType,
+          caption: captionText || '',
+          messageSecret: window.crypto.getRandomValues(new Uint8Array(32)),
+          cannotBeRanked: true,
+          ...mediaOptions,
+        });
+
+        const mediaUpdate = (data) =>
+          window.require('WAWebMediaUpdateMsg')(data, mediaOptions);
+
+        await window.require('WAWebSendStatusMsgAction').sendStatusMediaMsgAction(msg, mediaUpdate);
+      }, media.data, media.mimetype, caption || '');
+    }
+
+    this.logger.info(`Status posted (${statusType})`);
+    return { success: true };
   }
 
   async logout() {
